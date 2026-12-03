@@ -12,7 +12,6 @@ import {
   appendDevLogs,
 } from "./store.js";
 import { buildEarCardHtml, destroyChart, escapeHtml, renderDpGramChart } from "./dpgram_chart.js";
-import { fetchDevRuns, loadDevSpectrum } from "./dev.js";
 
 let eventSource = null;
 let elapsedTimerHandle = null;
@@ -145,13 +144,6 @@ function handleTelemetryEvent(ev) {
       }
       if (ev.dev_filename) {
         s.dev_file = ev.dev_filename;
-        if (store.settings.dev_mode) {
-          if (store.activeTab === "dev") {
-            fetchDevRuns().then(() => loadDevSpectrum(ev.dev_filename));
-          } else {
-            store.dev.pendingRunFilename = ev.dev_filename;
-          }
-        }
       }
       if (s.workflow === "bilateral" && ev.ear === "left" && !s.right_result) {
         s.state = "waiting_for_next_ear";

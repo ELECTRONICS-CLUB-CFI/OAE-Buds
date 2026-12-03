@@ -142,15 +142,51 @@ function decimateEnvelopePoints(mins, maxs, targetPoints = 400) {
   return { minPts, maxPts };
 }
 
-export async function fetchDevRuns() {
+let latestKnownRunFilename = null;
+let activeSpectrumRequestId = 0;
+
+export async function fetchDevRuns(options = {}) {
   if (!store.settings.dev_mode) return;
+  const opts = options && typeof options === "object" && !("target" in options) ? options : {};
+  const selectLatest = Boolean(opts.selectLatest);
+  const preferredFilename = typeof opts.preferredFilename === "string" && opts.preferredFilename ? opts.preferredFilename : null;
+
   try {
     const resp = await fetch("/api/dev/runs?limit=30", { cache: "no-store" });
     if (!resp.ok) return;
     const data = await resp.json();
-    store.dev.runs = data.runs || [];
-    if (!store.dev.selectedRunFilename && store.dev.runs.length > 0) {
-      await loadDevSpectrum(store.dev.runs[0].filename);
+    const prevNewest = latestKnownRunFilename;
+    const runs = data.runs || [];
+    store.dev.runs = runs;
+    const newest = runs.length > 0 ? runs[0].filename : null;
+    latestKnownRunFilename = newest;
+
+    if (!runs.length) {
+      store.dev.selectedRunFilename = null;
+      store.dev.spectrumData = null;
+      store.dev.selectedPairIndex = 0;
+      notify("dev_metrics");
+      return;
+    }
+
+    const selectedStillExists =
+      Boolean(store.dev.selectedRunFilename) &&
+      runs.some((r) => r.filename === store.dev.selectedRunFilename);
+
+    let targetFilename = store.dev.selectedRunFilename;
+    if (preferredFilename && runs.some((r) => r.filename === preferredFilename)) {
+      targetFilename = preferredFilename;
+    } else if (selectLatest) {
+      targetFilename = newest;
+    } else if (!selectedStillExists) {
+      targetFilename = newest;
+    } else if (prevNewest && newest && newest !== prevNewest) {
+      // A newer recording appeared on disk since last fetch: switch to it automatically
+      targetFilename = newest;
+    }
+
+    if (targetFilename && (targetFilename !== store.dev.selectedRunFilename || !store.dev.spectrumData)) {
+      await loadDevSpectrum(targetFilename);
       return;
     }
   } catch (err) {
@@ -161,9 +197,11 @@ export async function fetchDevRuns() {
 
 export async function loadDevSpectrum(filename) {
   if (!filename) return;
+  const reqId = ++activeSpectrumRequestId;
   store.dev.selectedRunFilename = filename;
   try {
     const resp = await fetch(`/api/dev/spectrum/${encodeURIComponent(filename)}`, { cache: "no-store" });
+    if (reqId !== activeSpectrumRequestId) return;
     if (resp.ok) {
       store.dev.spectrumData = await resp.json();
       store.dev.selectedPairIndex = 0;
@@ -171,7 +209,9 @@ export async function loadDevSpectrum(filename) {
   } catch (err) {
     console.error("Failed to load dev spectrum:", err);
   }
-  notify("dev_metrics");
+  if (reqId === activeSpectrumRequestId) {
+    notify("dev_metrics");
+  }
 }
 
 let lastRunsSelectKey = "";
@@ -249,25 +289,8 @@ function updateOrCreateBarChart(canvas, entries, colors) {
   const vals = entries.map((e) => e.db);
   const bgColors = entries.map((e) => e.color);
 
-  if (canvas._oaeChart && canvas._oaeChartMode !== "bars") {
-    destroyDevCanvasChart("dev-fft-canvas");
-  }
-
-  const existing = canvas._oaeChart;
-  if (existing) {
-    existing.data.labels = labels;
-    existing.data.datasets[0].data = vals;
-    existing.data.datasets[0].backgroundColor = bgColors;
-    existing.data.datasets[0].borderColor = bgColors;
-    existing.options.plugins.oaeBarLabels = { textColor: colors.tickColor };
-    existing.options.scales.x.ticks.color = colors.tickColor;
-    existing.options.scales.x.grid.color = colors.gridColor;
-    existing.options.scales.y.title.color = colors.tickColor;
-    existing.options.scales.y.ticks.color = colors.tickColor;
-    existing.options.scales.y.grid.color = colors.gridColor;
-    existing.update("none");
-    return;
-  }
+  // Destroy and recreate cleanly inside the renderKey gate so Chart.js v4 scales & labels always redraw on pair/run switches
+  destroyDevCanvasChart("dev-fft-canvas");
 
   canvas._oaeChartMode = "bars";
   canvas._oaeChart = new window.Chart(canvas.getContext("2d"), {
@@ -315,28 +338,7 @@ function updateOrCreateBarChart(canvas, entries, colors) {
 
 function updateOrCreateFftChart(canvas, pts, markers, noiseDb, colors) {
   if (!canvas || typeof window.Chart === "undefined") return;
-  if (canvas._oaeChart && canvas._oaeChartMode !== "spectrum") {
-    destroyDevCanvasChart("dev-fft-canvas");
-  }
-
-  const existing = canvas._oaeChart;
-  if (existing) {
-    existing.data.datasets[0].data = pts;
-    existing.data.datasets[0].borderColor = colors.fftLineColor;
-    existing.options.plugins.oaeDevMarkers = {
-      markers,
-      noiseDb,
-      noiseLineColor: colors.noiseLineColor,
-    };
-    existing.options.scales.x.title.color = colors.tickColor;
-    existing.options.scales.x.ticks.color = colors.tickColor;
-    existing.options.scales.x.grid.color = colors.gridColor;
-    existing.options.scales.y.title.color = colors.tickColor;
-    existing.options.scales.y.ticks.color = colors.tickColor;
-    existing.options.scales.y.grid.color = colors.gridColor;
-    existing.update("none");
-    return;
-  }
+  destroyDevCanvasChart("dev-fft-canvas");
 
   canvas._oaeChartMode = "spectrum";
   canvas._oaeChart = new window.Chart(canvas.getContext("2d"), {
@@ -394,19 +396,7 @@ function updateOrCreateFftChart(canvas, pts, markers, noiseDb, colors) {
 function updateOrCreateWaveChart(canvas, minPts, maxPts, colors) {
   if (!canvas || typeof window.Chart === "undefined") return;
   const maxX = Math.max(1, minPts.length - 1);
-  const existing = canvas._oaeChart;
-  if (existing) {
-    existing.data.datasets[0].data = minPts;
-    existing.data.datasets[0].borderColor = colors.waveColor;
-    existing.data.datasets[1].data = maxPts;
-    existing.data.datasets[1].borderColor = colors.waveColor;
-    existing.options.scales.x.max = maxX;
-    existing.options.scales.y.title.color = colors.tickColor;
-    existing.options.scales.y.ticks.color = colors.tickColor;
-    existing.options.scales.y.grid.color = colors.gridColor;
-    existing.update("none");
-    return;
-  }
+  destroyDevCanvasChart("dev-wave-canvas");
 
   canvas._oaeChart = new window.Chart(canvas.getContext("2d"), {
     type: "line",
@@ -458,22 +448,38 @@ function updateOrCreateWaveChart(canvas, minPts, maxPts, colors) {
   });
 }
 
+function formatRunTimestamp(tsMs) {
+  const n = Number(tsMs);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  try {
+    const d = new Date(n);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${hh}:${mm}:${ss}`;
+  } catch (_) {
+    return "";
+  }
+}
+
 function renderSpectrumAndWaveform() {
   const data = store.dev.spectrumData;
   const runSelect = document.getElementById("dev-run-select");
   if (runSelect) {
     const runs = store.dev.runs || [];
-    const selectKey = runs.map((r) => r.filename).join("|");
+    const selectKey = runs.map((r) => `${r.filename}:${r.timestamp_ms || 0}`).join("|");
     if (selectKey !== lastRunsSelectKey) {
       lastRunsSelectKey = selectKey;
       runSelect.innerHTML = runs.length
         ? runs
-            .map(
-              (r) =>
-                `<option value="${escapeHtml(r.filename)}">${escapeHtml(r.patient_id)} (${escapeHtml(
-                  String(r.ear || "").toUpperCase()
-                )}) — ${escapeHtml(r.filename)}</option>`
-            )
+            .map((r) => {
+              const timeStr = formatRunTimestamp(r.timestamp_ms);
+              const earLabel = String(r.ear || "").toUpperCase();
+              const label = timeStr
+                ? `${r.patient_id} (${earLabel}) — ${timeStr} — ${r.filename}`
+                : `${r.patient_id} (${earLabel}) — ${r.filename}`;
+              return `<option value="${escapeHtml(r.filename)}">${escapeHtml(label)}</option>`;
+            })
             .join("")
         : '<option value="">No --dev-telemetry runs recorded yet</option>';
     }
@@ -565,6 +571,10 @@ function renderSpectrumAndWaveform() {
     return;
   }
 
+  if (typeof window.Chart === "undefined") {
+    return;
+  }
+
   const theme = getEffectiveTheme();
   const renderKey = `${store.dev.selectedRunFilename}:${idx}:${sampleRate}:${theme}:${devChartMode}`;
   if (renderKey === lastSpectrumRenderKey) return;
@@ -603,13 +613,19 @@ function renderSpectrumAndWaveform() {
         .filter((e) => e.hz !== null)
         .map((e) => ({ hz: e.hz, color: e.color }));
       updateOrCreateFftChart(fftCanvas, pts, markers, Number(pair.noise_db || 0) - normOffsetDb, colors);
+    } else {
+      destroyDevCanvasChart("dev-fft-canvas");
     }
   }
 
   const waveCanvas = document.getElementById("dev-wave-canvas");
-  if (waveCanvas && pair.waveform) {
-    const { minPts, maxPts } = decimateEnvelopePoints(pair.waveform.min, pair.waveform.max, 400);
-    updateOrCreateWaveChart(waveCanvas, minPts, maxPts, colors);
+  if (waveCanvas) {
+    if (pair.waveform) {
+      const { minPts, maxPts } = decimateEnvelopePoints(pair.waveform.min, pair.waveform.max, 400);
+      updateOrCreateWaveChart(waveCanvas, minPts, maxPts, colors);
+    } else {
+      destroyDevCanvasChart("dev-wave-canvas");
+    }
   }
 }
 
@@ -773,7 +789,9 @@ export function renderDev() {
 }
 
 export function initDev() {
-  document.getElementById("btn-dev-refresh-runs").addEventListener("click", fetchDevRuns);
+  document.getElementById("btn-dev-refresh-runs").addEventListener("click", () => {
+    fetchDevRuns({ selectLatest: true });
+  });
   document.getElementById("dev-run-select").addEventListener("change", (e) => {
     if (e.target.value) loadDevSpectrum(e.target.value);
   });

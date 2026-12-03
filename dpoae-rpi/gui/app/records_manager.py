@@ -217,7 +217,7 @@ class RecordsManager:
             if stale not in seen_files:
                 del self._dev_runs_index[stale]
 
-        runs.sort(key=lambda r: r["timestamp_ms"], reverse=True)
+        runs.sort(key=lambda r: (r["timestamp_ms"], r["filename"]), reverse=True)
         return runs[: max(1, limit)]
 
     def list_records(

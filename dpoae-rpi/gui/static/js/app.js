@@ -6,7 +6,7 @@ import { store, subscribe, notify, hydrateFromServer, updateSettings, getEffecti
 import { initScreening, renderScreening, connectTelemetry } from "./screening.js";
 import { initRecords, renderRecords, fetchRecords, refreshOpenModalCharts } from "./records.js";
 import { initSettings, renderSettings } from "./settings.js";
-import { initDev, renderDev, fetchDevRuns, loadDevSpectrum, clearDevChartsBeforeThemeSwap } from "./dev.js";
+import { initDev, renderDev, fetchDevRuns, clearDevChartsBeforeThemeSwap } from "./dev.js";
 
 const dirtyTabs = new Set(["records", "settings", "dev"]);
 
@@ -120,13 +120,8 @@ async function activateTab(tabName) {
   } else if (store.activeTab === "dev" && store.settings.dev_mode) {
     renderTabByName("dev");
     const pending = store.dev.pendingRunFilename;
-    if (pending) {
-      store.dev.pendingRunFilename = null;
-      await fetchDevRuns();
-      await loadDevSpectrum(pending);
-    } else if (!store.dev.runs.length) {
-      await fetchDevRuns();
-    }
+    store.dev.pendingRunFilename = null;
+    await fetchDevRuns(pending ? { preferredFilename: pending } : {});
   } else if (dirtyTabs.has(store.activeTab)) {
     renderTabByName(store.activeTab);
   }
@@ -171,10 +166,25 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   let prevSessionState = store.activeSession.state;
+  let prevSessionDevFile = store.activeSession.dev_file || null;
   subscribe("session", () => {
     renderHeaderBadges();
     scheduleTabRender("screening");
     scheduleTabRender("dev");
+
+    const nextDevFile = store.activeSession.dev_file || null;
+    if (nextDevFile && nextDevFile !== prevSessionDevFile) {
+      prevSessionDevFile = nextDevFile;
+      if (store.settings.dev_mode) {
+        if (store.activeTab === "dev") {
+          fetchDevRuns({ preferredFilename: nextDevFile });
+        } else {
+          store.dev.pendingRunFilename = nextDevFile;
+        }
+      }
+    } else if (!nextDevFile) {
+      prevSessionDevFile = null;
+    }
 
     if (
       prevSessionState !== "completed" &&

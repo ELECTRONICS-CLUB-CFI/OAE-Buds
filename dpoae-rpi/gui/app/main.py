@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -300,6 +301,68 @@ def create_app(
     async def dev_list_runs(limit: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
         runs = records_mgr.list_dev_runs(limit=limit)
         return {"runs": runs, "count": len(runs)}
+
+    @app.get("/api/dev/wavs")
+    async def dev_list_wavs(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+        wavs = records_mgr.list_dev_wavs(limit=limit)
+        return {"wavs": wavs, "count": len(wavs)}
+
+    @app.post("/api/dev/analyze-wav")
+    async def dev_analyze_uploaded_wav(
+        request: Request,
+        target_hz: float | None = Query(default=None, ge=50.0, le=20000.0),
+        f2_hz: float | None = Query(default=None, ge=50.0, le=20000.0),
+        filename: str = Query(default="uploaded.wav", max_length=128),
+    ) -> dict[str, Any]:
+        body = await request.body()
+        if len(body) < 44:
+            raise HTTPException(status_code=400, detail="Uploaded WAV file is empty or invalid.")
+        if len(body) > 32 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Uploaded WAV file exceeds 32 MB limit.")
+        if body[:4] != b"RIFF":
+            raise HTTPException(status_code=400, detail="Uploaded file must be an uncompressed RIFF/WAVE (.wav) file.")
+
+        safe_label = Path(filename).name or "uploaded.wav"
+        with tempfile.TemporaryDirectory(prefix="oae_wav_") as tmp_dir:
+            tmp_wav = Path(tmp_dir) / "upload.wav"
+            tmp_wav.write_bytes(body)
+            try:
+                data = await session_mgr.analyze_wav_file(tmp_wav, target_hz=target_hz, f2_hz=f2_hz)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        data["patient_id"] = safe_label
+        data["filename"] = f"upload:{safe_label}"
+        data["ephemeral"] = True
+        if isinstance(data.get("pairs"), list) and data["pairs"]:
+            data["pairs"][0]["wav_file"] = ""
+        return data
+
+    @app.get("/api/dev/analyze-wav/{filename}")
+    async def dev_analyze_saved_wav(
+        filename: str,
+        target_hz: float | None = Query(default=None, ge=50.0, le=20000.0),
+        f2_hz: float | None = Query(default=None, ge=50.0, le=20000.0),
+    ) -> dict[str, Any]:
+        try:
+            wav_path = records_mgr.get_wav_path(filename)
+        except InvalidRecordPathError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if wav_path is None:
+            raise HTTPException(status_code=404, detail="WAV recording not found.")
+        try:
+            data = await session_mgr.analyze_wav_file(wav_path, target_hz=target_hz, f2_hz=f2_hz)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        data["patient_id"] = filename
+        data["filename"] = f"wav:{filename}"
+        data["ephemeral"] = True
+        return data
 
     @app.get("/api/dev/wav/{filename}")
     async def dev_get_wav(filename: str) -> FileResponse:

@@ -376,8 +376,59 @@ class SessionManager:
 
             wav_path = result_ev.get("wav_file") or ""
             result_ev["wav_filename"] = Path(wav_path).name if wav_path else None
+            dev_path = result_ev.get("dev_file") or ""
+            result_ev["dev_filename"] = Path(dev_path).name if dev_path else None
             await self._broadcast(result_ev)
             return result_ev
+
+    async def analyze_wav_file(
+        self,
+        wav_path: Path,
+        target_hz: float | None = None,
+        f2_hz: float | None = None,
+    ) -> dict[str, Any]:
+        """Run C++ offline --analyze-wav on a WAV file (hardware-free, ephemeral)."""
+        if not self.binary_path.is_file():
+            raise FileNotFoundError(f"Screening binary not found at {self.binary_path}")
+        if not wav_path.is_file():
+            raise FileNotFoundError(f"WAV file not found at {wav_path}")
+
+        cmd = [
+            str(self.binary_path),
+            "--analyze-wav", str(wav_path),
+            "--json-stream",
+        ]
+        if target_hz is not None and target_hz > 0:
+            cmd.extend(["--freq", str(target_hz)])
+        if f2_hz is not None and f2_hz > 0:
+            cmd.extend(["--f2", str(f2_hz)])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_bytes, stderr_bytes = await proc.communicate()
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+
+        if proc.returncode != 0:
+            err_msg = stderr_text or stdout_text or f"WAV analysis failed (exit code {proc.returncode})."
+            try:
+                parsed_err = json.loads(stdout_text)
+                if isinstance(parsed_err, dict) and parsed_err.get("message"):
+                    err_msg = str(parsed_err["message"])
+            except json.JSONDecodeError:
+                pass
+            raise ValueError(err_msg)
+
+        try:
+            data = json.loads(stdout_text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid analyzer output: {exc}") from exc
+        if not isinstance(data, dict) or "pairs" not in data:
+            raise ValueError("Analyzer did not return valid spectrum pairs.")
+        return data
 
     async def stop_test(self) -> dict[str, Any]:
         proc = self._process

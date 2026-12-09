@@ -365,13 +365,25 @@
         <div class="card">
           <div class="card-header">
             <h2>FFT Spectrum &amp; Waveform Inspector</h2>
-            <p class="muted">Inspect decimated 500 Hz–6 kHz FFT spectra, clipping stats, and min/max PCM envelopes.</p>
+            <p class="muted">Inspect FFT spectra, harmonics/THD, key tone bars, clipping stats, and min/max PCM envelopes for screenings, tone tests, or uploaded WAV files.</p>
           </div>
 
           <div class="dev-run-toolbar">
             <select id="dev-run-select" aria-label="Select Dev Run"></select>
             <button type="button" id="btn-dev-refresh-runs" class="btn btn-outline btn-sm">Refresh</button>
           </div>
+
+          <div class="dev-wav-toolbar">
+            <select id="dev-wav-select" aria-label="Select Saved WAV to Analyze">
+              <option value="">Select saved .wav in results/...</option>
+            </select>
+            <input id="dev-wav-target-hz" type="number" min="50" max="20000" step="1" placeholder="Target / f1 Hz (auto)" aria-label="Optional Target or f1 Frequency (Hz)" />
+            <input id="dev-wav-f2-hz" type="number" min="50" max="20000" step="1" placeholder="f2 Hz (optional)" aria-label="Optional Secondary f2 Frequency (Hz)" />
+            <button type="button" id="btn-dev-analyze-saved" class="btn btn-outline btn-sm">Analyze WAV</button>
+            <input id="dev-wav-upload" type="file" accept=".wav,audio/wav" class="hidden" />
+            <button type="button" id="btn-dev-upload-wav" class="btn btn-outline btn-sm">Upload .wav</button>
+          </div>
+          <div id="dev-wav-error" class="alert alert-danger hidden" style="margin-bottom:0.75rem;"></div>
 
           <div id="dev-pair-tabs" class="pair-tabs"></div>
           <div id="dev-pair-metrics" class="dev-metrics-row"></div>
@@ -380,7 +392,7 @@
             <span class="muted" style="margin:0;">Frequency View:</span>
             <div id="dev-chart-mode-tabs" class="pair-tabs" style="margin-bottom:0;">
               <button type="button" class="btn btn-sm btn-primary dev-mode-btn" data-mode="bars">Bar Chart (Key Tones)</button>
-              <button type="button" class="btn btn-sm btn-outline dev-mode-btn" data-mode="spectrum">Spectrum (500–6k Hz)</button>
+              <button type="button" id="dev-mode-spectrum-btn" class="btn btn-sm btn-outline dev-mode-btn" data-mode="spectrum">Spectrum (500–6k Hz)</button>
             </div>
           </div>
 

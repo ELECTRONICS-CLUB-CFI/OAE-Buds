@@ -216,3 +216,70 @@ def test_tone_test_endpoint_hardware_check_and_409_conflict(tmp_path: Path) -> N
         conflict_resp = client.post("/api/dev/tone-test", json={"channel": "left", "freq_hz": 1000})
         assert conflict_resp.status_code == 409
         assert client.post("/api/test/stop").status_code == 200
+
+
+def test_analyze_wav_endpoints_and_tone_test_sidecar(tmp_path: Path) -> None:
+    import math
+    import struct
+
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create a real 1.0s 1000 Hz + 2000 Hz (10% THD) mono WAV file
+    fs = 48000
+    samples = bytearray()
+    for i in range(fs):
+        t = i / fs
+        v = int(2000.0 * math.sin(2.0 * math.pi * 1000.0 * t) + 200.0 * math.sin(2.0 * math.pi * 2000.0 * t))
+        samples.extend(struct.pack("<h", max(-32768, min(32767, v))))
+
+    subchunk2 = len(samples)
+    wav_bytes = (
+        b"RIFF"
+        + struct.pack("<I", 36 + subchunk2)
+        + b"WAVEfmt "
+        + struct.pack("<IHHIIHH", 16, 1, 1, fs, fs * 2, 2, 16)
+        + b"data"
+        + struct.pack("<I", subchunk2)
+        + bytes(samples)
+    )
+    saved_wav = results_dir / "bench-sample.wav"
+    saved_wav.write_bytes(wav_bytes)
+
+    app = create_app(
+        repo_root=REPO_ROOT,
+        binary_path=BINARY_PATH,
+        config_path=CONFIG_PATH,
+        results_dir=results_dir,
+        cards_path=tmp_path / "missing_cards",
+    )
+
+    with TestClient(app) as client:
+        wavs_resp = client.get("/api/dev/wavs")
+        assert wavs_resp.status_code == 200
+        assert wavs_resp.json()["wavs"][0]["filename"] == "bench-sample.wav"
+
+        saved_res = client.get("/api/dev/analyze-wav/bench-sample.wav")
+        assert saved_res.status_code == 200
+        saved_json = saved_res.json()
+        assert saved_json["run_type"] == "wav_analysis"
+        assert saved_json["pairs"][0]["measured_peak_hz"] == 1000.0
+        assert saved_json["pairs"][0]["h2_bin"] == 2000
+        assert len(saved_json["pairs"][0]["spectrum"]["freqs_hz"]) == 512
+        assert len(saved_json["pairs"][0]["waveform"]["min"]) == 500
+
+        upload_res = client.post(
+            "/api/dev/analyze-wav?filename=mic_capture.wav&target_hz=1000",
+            content=wav_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert upload_res.status_code == 200
+        up_json = upload_res.json()
+        assert up_json["patient_id"] == "mic_capture.wav"
+        assert up_json["ephemeral"] is True
+        assert up_json["pairs"][0]["f1"] == 1000
+        # Ephemeral upload must not leave extra files in results_dir
+        assert [p.name for p in results_dir.iterdir()] == ["bench-sample.wav"]
+
+        bad_res = client.post("/api/dev/analyze-wav?filename=bad.wav", content=b"NOT_A_WAV" * 10)
+        assert bad_res.status_code == 400

@@ -84,10 +84,13 @@ export const store = {
   },
   dev: {
     runs: [],
+    wavs: [],
     selectedRunFilename: null,
     pendingRunFilename: null,
     spectrumData: null,
     selectedPairIndex: 0,
+    wavAnalyzeBusy: false,
+    wavAnalyzeError: null,
     toneTestBusy: false,
     toneTestResult: null,
     toneTestError: null,

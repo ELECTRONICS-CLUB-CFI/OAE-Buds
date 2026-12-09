@@ -183,6 +183,97 @@ TEST(SessionMockTest, ToneTestClampsSafetyAmplitudeAndDetectsPeak) {
     EXPECT_EQ(res.clipped_samples, 0u);
     EXPECT_FALSE(res.wav_file.empty());
     EXPECT_TRUE(std::filesystem::exists(res.wav_file));
+    EXPECT_FALSE(res.dev_telemetry_file.empty());
+    EXPECT_TRUE(std::filesystem::exists(res.dev_telemetry_file));
+    EXPECT_GT(res.snr_db, 10.0);
+
+    std::ifstream dev_in(res.dev_telemetry_file);
+    std::string dev_json((std::istreambuf_iterator<char>(dev_in)), std::istreambuf_iterator<char>());
+    EXPECT_NE(dev_json.find("\"run_type\": \"tone_test\""), std::string::npos);
+    EXPECT_NE(dev_json.find("\"analysis_mode\": \"single_tone\""), std::string::npos);
+    EXPECT_NE(dev_json.find("\"thd_percent\""), std::string::npos);
+    EXPECT_NE(dev_json.find("\"freqs_hz\""), std::string::npos);
+}
+
+TEST(SessionMockTest, AnalyzeWavSupportsMonoAndStereoPcm) {
+    std::filesystem::create_directories("./test_results");
+    const std::string mono_path = "./test_results/analyze_test_mono.wav";
+
+    // Generate 1s 1500 Hz tone + 10% 3000 Hz 2nd harmonic at 48 kHz
+    std::vector<int16_t> samples(48000);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        double t = static_cast<double>(i) / 48000.0;
+        double val = 2000.0 * std::sin(2.0 * M_PI * 1500.0 * t)
+                   + 200.0 * std::sin(2.0 * M_PI * 3000.0 * t);
+        samples[i] = static_cast<int16_t>(val);
+    }
+    ASSERT_TRUE(oae::session::SessionRunner::save_wav(mono_path, samples, 48000));
+
+    std::string out_json;
+    std::string err;
+    oae::session::WavAnalysisOptions opts;
+    opts.label = "Bench Mono";
+    ASSERT_TRUE(oae::session::SessionRunner::analyze_wav_file(mono_path, opts, out_json, &err));
+    EXPECT_TRUE(err.empty());
+    EXPECT_NE(out_json.find("\"run_type\": \"wav_analysis\""), std::string::npos);
+    EXPECT_NE(out_json.find("\"measured_peak_hz\": 1500.0"), std::string::npos);
+    EXPECT_NE(out_json.find("\"h2_bin\": 3000"), std::string::npos);
+    EXPECT_NE(out_json.find("\"thd_percent\": 10.00"), std::string::npos);
+
+    // Also test stereo 44.1 kHz WAV loading & downmixing
+    const std::string stereo_path = "./test_results/analyze_test_stereo.wav";
+    uint32_t fs_stereo = 44100;
+    uint32_t frames = fs_stereo;
+    uint32_t subchunk2 = frames * 4;
+    uint32_t chunk_sz = 36 + subchunk2;
+    std::ofstream out(stereo_path, std::ios::binary);
+    uint16_t pcm_fmt = 1, chans = 2, align = 4, bps = 16;
+    uint32_t subchunk1 = 16, byte_rate = fs_stereo * 4;
+    out.write("RIFF", 4);
+    out.write(reinterpret_cast<const char*>(&chunk_sz), 4);
+    out.write("WAVEfmt ", 8);
+    out.write(reinterpret_cast<const char*>(&subchunk1), 4);
+    out.write(reinterpret_cast<const char*>(&pcm_fmt), 2);
+    out.write(reinterpret_cast<const char*>(&chans), 2);
+    out.write(reinterpret_cast<const char*>(&fs_stereo), 4);
+    out.write(reinterpret_cast<const char*>(&byte_rate), 4);
+    out.write(reinterpret_cast<const char*>(&align), 2);
+    out.write(reinterpret_cast<const char*>(&bps), 2);
+    out.write("data", 4);
+    out.write(reinterpret_cast<const char*>(&subchunk2), 4);
+    for (uint32_t i = 0; i < frames; ++i) {
+        double t = static_cast<double>(i) / static_cast<double>(fs_stereo);
+        int16_t v = static_cast<int16_t>(3000.0 * std::sin(2.0 * M_PI * 2000.0 * t));
+        out.write(reinterpret_cast<const char*>(&v), 2);
+        out.write(reinterpret_cast<const char*>(&v), 2);
+    }
+    out.close();
+
+    std::string stereo_json;
+    ASSERT_TRUE(oae::session::SessionRunner::analyze_wav_file(stereo_path, opts, stereo_json, &err));
+    EXPECT_NE(stereo_json.find("\"sample_rate\": 44100"), std::string::npos);
+    EXPECT_NE(stereo_json.find("\"measured_peak_hz\": 2000.0"), std::string::npos);
+
+    // Dual-tone DPOAE WAV (f1=1640 Hz softer than f2=2016 Hz, plus 2f1-f2=1264 Hz) auto-detects dual_tone
+    const std::string dual_path = "./test_results/analyze_test_dual.wav";
+    std::vector<int16_t> dual_samples(48000);
+    for (size_t i = 0; i < dual_samples.size(); ++i) {
+        double t = static_cast<double>(i) / 48000.0;
+        double val = 1500.0 * std::sin(2.0 * M_PI * 1640.0 * t)
+                   + 3000.0 * std::sin(2.0 * M_PI * 2016.0 * t)
+                   + 200.0 * std::sin(2.0 * M_PI * 1264.0 * t);
+        dual_samples[i] = static_cast<int16_t>(val);
+    }
+    ASSERT_TRUE(oae::session::SessionRunner::save_wav(dual_path, dual_samples, 48000));
+
+    std::string dual_json;
+    oae::session::WavAnalysisOptions auto_opts;
+    ASSERT_TRUE(oae::session::SessionRunner::analyze_wav_file(dual_path, auto_opts, dual_json, &err));
+    EXPECT_NE(dual_json.find("\"analysis_mode\": \"dual_tone\""), std::string::npos);
+    EXPECT_NE(dual_json.find("\"f1\": 1640"), std::string::npos);
+    EXPECT_NE(dual_json.find("\"f2\": 2016"), std::string::npos);
+    EXPECT_NE(dual_json.find("\"oae_bin\": 1264"), std::string::npos);
+    EXPECT_NE(dual_json.find("\"imd_bin\": 2392"), std::string::npos);
 }
 
 #ifndef GTEST_INCLUDE_GTEST_GTEST_H_

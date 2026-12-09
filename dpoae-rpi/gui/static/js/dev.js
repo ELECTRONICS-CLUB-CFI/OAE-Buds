@@ -19,6 +19,19 @@ function getClippedDpr() {
   return Math.min(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1, 1.5);
 }
 
+let localAudioObjectUrl = null;
+
+function revokeLocalAudioUrl() {
+  if (localAudioObjectUrl) {
+    try {
+      URL.revokeObjectURL(localAudioObjectUrl);
+    } catch (_) {
+      // ignore in non-browser test environments
+    }
+    localAudioObjectUrl = null;
+  }
+}
+
 function releaseAudioElement(audioEl) {
   if (!audioEl) return;
   try {
@@ -145,6 +158,18 @@ function decimateEnvelopePoints(mins, maxs, targetPoints = 400) {
 let latestKnownRunFilename = null;
 let activeSpectrumRequestId = 0;
 
+export async function fetchDevWavs() {
+  if (!store.settings.dev_mode) return;
+  try {
+    const resp = await fetch("/api/dev/wavs?limit=50", { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    store.dev.wavs = data.wavs || [];
+  } catch (err) {
+    console.error("Failed to fetch dev wavs:", err);
+  }
+}
+
 export async function fetchDevRuns(options = {}) {
   if (!store.settings.dev_mode) return;
   const opts = options && typeof options === "object" && !("target" in options) ? options : {};
@@ -152,9 +177,12 @@ export async function fetchDevRuns(options = {}) {
   const preferredFilename = typeof opts.preferredFilename === "string" && opts.preferredFilename ? opts.preferredFilename : null;
 
   try {
-    const resp = await fetch("/api/dev/runs?limit=30", { cache: "no-store" });
-    if (!resp.ok) return;
-    const data = await resp.json();
+    const [runsResp] = await Promise.all([
+      fetch("/api/dev/runs?limit=30", { cache: "no-store" }),
+      fetchDevWavs(),
+    ]);
+    if (!runsResp.ok) return;
+    const data = await runsResp.json();
     const prevNewest = latestKnownRunFilename;
     const runs = data.runs || [];
     store.dev.runs = runs;
@@ -162,13 +190,18 @@ export async function fetchDevRuns(options = {}) {
     latestKnownRunFilename = newest;
 
     if (!runs.length) {
-      store.dev.selectedRunFilename = null;
-      store.dev.spectrumData = null;
-      store.dev.selectedPairIndex = 0;
+      if (!String(store.dev.selectedRunFilename || "").startsWith("upload:") && !String(store.dev.selectedRunFilename || "").startsWith("wav:")) {
+        store.dev.selectedRunFilename = null;
+        store.dev.spectrumData = null;
+        store.dev.selectedPairIndex = 0;
+      }
       notify("dev_metrics");
       return;
     }
 
+    const isEphemeralWav =
+      String(store.dev.selectedRunFilename || "").startsWith("upload:") ||
+      String(store.dev.selectedRunFilename || "").startsWith("wav:");
     const selectedStillExists =
       Boolean(store.dev.selectedRunFilename) &&
       runs.some((r) => r.filename === store.dev.selectedRunFilename);
@@ -178,6 +211,9 @@ export async function fetchDevRuns(options = {}) {
       targetFilename = preferredFilename;
     } else if (selectLatest) {
       targetFilename = newest;
+    } else if (isEphemeralWav && !preferredFilename) {
+      notify("dev_metrics");
+      return;
     } else if (!selectedStillExists) {
       targetFilename = newest;
     } else if (prevNewest && newest && newest !== prevNewest) {
@@ -199,6 +235,8 @@ export async function loadDevSpectrum(filename) {
   if (!filename) return;
   const reqId = ++activeSpectrumRequestId;
   store.dev.selectedRunFilename = filename;
+  store.dev.wavAnalyzeError = null;
+  revokeLocalAudioUrl();
   try {
     const resp = await fetch(`/api/dev/spectrum/${encodeURIComponent(filename)}`, { cache: "no-store" });
     if (reqId !== activeSpectrumRequestId) return;
@@ -214,7 +252,95 @@ export async function loadDevSpectrum(filename) {
   }
 }
 
+function readOptionalWavFreq(id) {
+  const el = document.getElementById(id);
+  const raw = el ? el.value.trim() : "";
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 50 && n <= 20000 ? n : null;
+}
+
+export async function analyzeSavedWav(filename, targetHz = null, f2Hz = null) {
+  if (!filename) return;
+  const reqId = ++activeSpectrumRequestId;
+  store.dev.wavAnalyzeBusy = true;
+  store.dev.wavAnalyzeError = null;
+  notify("dev_metrics");
+
+  const qs = new URLSearchParams();
+  if (targetHz !== null && targetHz > 0) qs.set("target_hz", String(targetHz));
+  if (f2Hz !== null && f2Hz > 0) qs.set("f2_hz", String(f2Hz));
+  const query = qs.toString() ? `?${qs.toString()}` : "";
+
+  try {
+    const resp = await fetch(`/api/dev/analyze-wav/${encodeURIComponent(filename)}${query}`, {
+      cache: "no-store",
+    });
+    const body = await resp.json().catch(() => ({}));
+    if (reqId !== activeSpectrumRequestId) return;
+    if (!resp.ok) {
+      throw new Error(body.detail || `Failed to analyze WAV (HTTP ${resp.status})`);
+    }
+    revokeLocalAudioUrl();
+    store.dev.selectedRunFilename = body.filename || `wav:${filename}`;
+    store.dev.spectrumData = body;
+    store.dev.selectedPairIndex = 0;
+  } catch (err) {
+    if (reqId === activeSpectrumRequestId) {
+      store.dev.wavAnalyzeError = err.message;
+    }
+  } finally {
+    if (reqId === activeSpectrumRequestId) {
+      store.dev.wavAnalyzeBusy = false;
+      notify("dev_metrics");
+    }
+  }
+}
+
+export async function analyzeUploadedWav(file, targetHz = null, f2Hz = null) {
+  if (!file) return;
+  const reqId = ++activeSpectrumRequestId;
+  store.dev.wavAnalyzeBusy = true;
+  store.dev.wavAnalyzeError = null;
+  notify("dev_metrics");
+
+  const qs = new URLSearchParams();
+  qs.set("filename", file.name || "uploaded.wav");
+  if (targetHz !== null && targetHz > 0) qs.set("target_hz", String(targetHz));
+  if (f2Hz !== null && f2Hz > 0) qs.set("f2_hz", String(f2Hz));
+
+  try {
+    const resp = await fetch(`/api/dev/analyze-wav?${qs.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const body = await resp.json().catch(() => ({}));
+    if (reqId !== activeSpectrumRequestId) return;
+    if (!resp.ok) {
+      throw new Error(body.detail || `Failed to analyze uploaded WAV (HTTP ${resp.status})`);
+    }
+    revokeLocalAudioUrl();
+    if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      localAudioObjectUrl = URL.createObjectURL(file);
+    }
+    store.dev.selectedRunFilename = body.filename || `upload:${file.name}`;
+    store.dev.spectrumData = body;
+    store.dev.selectedPairIndex = 0;
+  } catch (err) {
+    if (reqId === activeSpectrumRequestId) {
+      store.dev.wavAnalyzeError = err.message;
+    }
+  } finally {
+    if (reqId === activeSpectrumRequestId) {
+      store.dev.wavAnalyzeBusy = false;
+      notify("dev_metrics");
+    }
+  }
+}
+
 let lastRunsSelectKey = "";
+let lastWavsSelectKey = "";
 let lastPairMetaKey = "";
 let lastSpectrumRenderKey = "";
 let devChartMode = "bars"; // "bars" | "spectrum"
@@ -239,6 +365,48 @@ function lookupToneDb(pair, explicitVal, targetHz) {
 }
 
 function buildKeyToneEntries(pair, isDark, normOffsetDb = 0) {
+  if (pair?.analysis_mode === "single_tone") {
+    const entries = [
+      {
+        key: "target",
+        label: "Fundamental",
+        hz: Number(pair.f1),
+        fullLabel: `Fundamental (${pair.f1} Hz)`,
+        db: Number(pair.signal_db ?? pair.f1_db ?? 0) - normOffsetDb,
+        color: isDark ? "#4ade80" : "#15803d",
+      },
+    ];
+    if (Number(pair.h2_bin || 0) > 0) {
+      entries.push({
+        key: "h2",
+        label: "2f",
+        hz: Number(pair.h2_bin),
+        fullLabel: `2f Harmonic (${pair.h2_bin} Hz)`,
+        db: lookupToneDb(pair, pair.h2_db, pair.h2_bin) - normOffsetDb,
+        color: isDark ? "#fbbf24" : "#b45309",
+      });
+    }
+    if (Number(pair.h3_bin || 0) > 0) {
+      entries.push({
+        key: "h3",
+        label: "3f",
+        hz: Number(pair.h3_bin),
+        fullLabel: `3f Harmonic (${pair.h3_bin} Hz)`,
+        db: lookupToneDb(pair, pair.h3_db, pair.h3_bin) - normOffsetDb,
+        color: isDark ? "#38bdf8" : "#0369a1",
+      });
+    }
+    entries.push({
+      key: "noise",
+      label: "Noise Floor",
+      hz: null,
+      fullLabel: "Noise Floor",
+      db: Number(pair.noise_db || 0) - normOffsetDb,
+      color: isDark ? "#94a3b8" : "#64748b",
+    });
+    return entries;
+  }
+
   return [
     {
       key: "oae",
@@ -336,9 +504,12 @@ function updateOrCreateBarChart(canvas, entries, colors) {
   });
 }
 
-function updateOrCreateFftChart(canvas, pts, markers, noiseDb, colors) {
+function updateOrCreateFftChart(canvas, pts, markers, noiseDb, colors, xRange = null) {
   if (!canvas || typeof window.Chart === "undefined") return;
   destroyDevCanvasChart("dev-fft-canvas");
+
+  const minHz = xRange && Number.isFinite(xRange.minHz) ? xRange.minHz : 500;
+  const maxHz = xRange && Number.isFinite(xRange.maxHz) ? xRange.maxHz : 6000;
 
   canvas._oaeChartMode = "spectrum";
   canvas._oaeChart = new window.Chart(canvas.getContext("2d"), {
@@ -376,8 +547,8 @@ function updateOrCreateFftChart(canvas, pts, markers, noiseDb, colors) {
       scales: {
         x: {
           type: "linear",
-          min: 500,
-          max: 6000,
+          min: minHz,
+          max: maxHz,
           title: { display: true, text: "Frequency (Hz)", color: colors.tickColor },
           ticks: { color: colors.tickColor },
           grid: { color: colors.gridColor },
@@ -462,30 +633,86 @@ function formatRunTimestamp(tsMs) {
   }
 }
 
+function formatSpectrumRangeLabel(minHz, maxHz) {
+  const fmt = (hz) => (hz >= 1000 ? `${(hz / 1000).toFixed(hz % 1000 === 0 ? 0 : 1)}k` : `${Math.round(hz)}`);
+  return `Spectrum (${fmt(minHz)}–${fmt(maxHz)} Hz)`;
+}
+
 function renderSpectrumAndWaveform() {
   const data = store.dev.spectrumData;
   const runSelect = document.getElementById("dev-run-select");
   if (runSelect) {
     const runs = store.dev.runs || [];
-    const selectKey = runs.map((r) => `${r.filename}:${r.timestamp_ms || 0}`).join("|");
+    const ephemKey =
+      String(store.dev.selectedRunFilename || "").startsWith("upload:") ||
+      String(store.dev.selectedRunFilename || "").startsWith("wav:")
+        ? store.dev.selectedRunFilename
+        : "";
+    const selectKey = `${runs.map((r) => `${r.filename}:${r.timestamp_ms || 0}`).join("|")}|${ephemKey}`;
     if (selectKey !== lastRunsSelectKey) {
       lastRunsSelectKey = selectKey;
-      runSelect.innerHTML = runs.length
-        ? runs
-            .map((r) => {
-              const timeStr = formatRunTimestamp(r.timestamp_ms);
-              const earLabel = String(r.ear || "").toUpperCase();
-              const label = timeStr
-                ? `${r.patient_id} (${earLabel}) — ${timeStr} — ${r.filename}`
-                : `${r.patient_id} (${earLabel}) — ${r.filename}`;
-              return `<option value="${escapeHtml(r.filename)}">${escapeHtml(label)}</option>`;
-            })
-            .join("")
-        : '<option value="">No --dev-telemetry runs recorded yet</option>';
+      const optionsHtml = [];
+      if (ephemKey) {
+        const label = ephemKey.startsWith("upload:")
+          ? `[UPLOADED WAV] ${data?.patient_id || ephemKey.slice(7)}`
+          : `[SAVED WAV] ${data?.patient_id || ephemKey.slice(4)}`;
+        optionsHtml.push(`<option value="${escapeHtml(ephemKey)}">${escapeHtml(label)}</option>`);
+      }
+      if (runs.length) {
+        for (const r of runs) {
+          const timeStr = formatRunTimestamp(r.timestamp_ms);
+          const earLabel = String(r.ear || "").toUpperCase();
+          const prefix = r.run_type === "tone_test" ? "[TONE] " : "";
+          const label = timeStr
+            ? `${prefix}${r.patient_id} (${earLabel}) — ${timeStr} — ${r.filename}`
+            : `${prefix}${r.patient_id} (${earLabel}) — ${r.filename}`;
+          optionsHtml.push(`<option value="${escapeHtml(r.filename)}">${escapeHtml(label)}</option>`);
+        }
+      } else if (!ephemKey) {
+        optionsHtml.push('<option value="">No --dev-telemetry runs recorded yet</option>');
+      }
+      runSelect.innerHTML = optionsHtml.join("");
     }
     if (store.dev.selectedRunFilename && runSelect.value !== store.dev.selectedRunFilename) {
       runSelect.value = store.dev.selectedRunFilename;
     }
+  }
+
+  const wavSelect = document.getElementById("dev-wav-select");
+  if (wavSelect) {
+    const wavs = store.dev.wavs || [];
+    const wavKey = wavs.map((w) => `${w.filename}:${w.timestamp_ms || 0}`).join("|");
+    if (wavKey !== lastWavsSelectKey) {
+      lastWavsSelectKey = wavKey;
+      const prev = wavSelect.value;
+      wavSelect.innerHTML = wavs.length
+        ? wavs
+            .map((w) => {
+              const t = formatRunTimestamp(w.timestamp_ms);
+              const kb = Math.max(1, Math.round((Number(w.size_bytes) || 0) / 1024));
+              return `<option value="${escapeHtml(w.filename)}">${escapeHtml(w.filename)}${t ? ` (${t}, ${kb} KB)` : ""}</option>`;
+            })
+            .join("")
+        : '<option value="">No saved .wav files in results/</option>';
+      if (prev && wavs.some((w) => w.filename === prev)) {
+        wavSelect.value = prev;
+      }
+    }
+  }
+
+  const wavErr = document.getElementById("dev-wav-error");
+  if (wavErr) {
+    wavErr.classList.toggle("hidden", !store.dev.wavAnalyzeError);
+    wavErr.textContent = store.dev.wavAnalyzeError || "";
+  }
+  const analyzeSavedBtn = document.getElementById("btn-dev-analyze-saved");
+  if (analyzeSavedBtn) {
+    analyzeSavedBtn.disabled = Boolean(store.dev.wavAnalyzeBusy) || !(store.dev.wavs || []).length;
+    analyzeSavedBtn.textContent = store.dev.wavAnalyzeBusy ? "Analyzing..." : "Analyze WAV";
+  }
+  const uploadBtn = document.getElementById("btn-dev-upload-wav");
+  if (uploadBtn) {
+    uploadBtn.disabled = Boolean(store.dev.wavAnalyzeBusy);
   }
 
   const pairTabs = document.getElementById("dev-pair-tabs");
@@ -502,7 +729,7 @@ function renderSpectrumAndWaveform() {
       if (legendEl) legendEl.innerHTML = "";
       if (metricsEl) {
         metricsEl.innerHTML =
-          '<p class="muted">Run a screening while Developer Mode is active to inspect FFT spectra, waveform envelopes, and clipping metrics.</p>';
+          '<p class="muted">Run a screening or tone test while Developer Mode is active, or select/upload a WAV file to inspect FFT spectra, harmonics, and waveforms.</p>';
       }
       releaseAudioElement(wavAudio);
       if (wavLink) wavLink.classList.add("hidden");
@@ -517,18 +744,40 @@ function renderSpectrumAndWaveform() {
   const pair = pairs[idx];
   const sampleRate = Math.max(1, Number(data?.sample_rate || 48000));
   const normOffsetDb = 20 * Math.log10(sampleRate);
-  const pairMetaKey = `${store.dev.selectedRunFilename}:${idx}:${pairs.length}:${sampleRate}:${pair.wav_file || ""}:${pair.segments_used}`;
+  const runType = data?.run_type || "screening";
+  const isBenchRun = runType === "tone_test" || runType === "wav_analysis" || Boolean(pair.analysis_mode);
+  const freqsArr = pair?.spectrum?.freqs_hz || [];
+  const specMinHz = freqsArr.length ? Math.floor(Math.min(500, Number(freqsArr[0])) / 50) * 50 : (isBenchRun ? 50 : 500);
+  const specMaxHz = freqsArr.length
+    ? Math.ceil(Number(freqsArr[freqsArr.length - 1]) / 500) * 500
+    : (isBenchRun ? Math.min(Math.floor(sampleRate / 2), 10000) : 6000);
+
+  const specBtn = document.getElementById("dev-mode-spectrum-btn");
+  if (specBtn) {
+    specBtn.textContent = formatSpectrumRangeLabel(specMinHz, specMaxHz);
+  }
+
+  const pairMetaKey = `${store.dev.selectedRunFilename}:${idx}:${pairs.length}:${sampleRate}:${pair.wav_file || ""}:${localAudioObjectUrl || ""}:${pair.segments_used}`;
   if (pairMetaKey !== lastPairMetaKey) {
     lastPairMetaKey = pairMetaKey;
     if (pairTabs) {
-      pairTabs.innerHTML = pairs
-        .map(
-          (p, i) =>
-            `<button type="button" class="btn btn-sm ${i === idx ? "btn-primary" : "btn-outline"} dev-pair-btn" data-idx="${i}">Pair ${
-              p.pair_index
-            }: ${p.f2} Hz</button>`
-        )
-        .join("");
+      if (isBenchRun) {
+        const earTag = String(data?.ear || "wav").toUpperCase();
+        const modeDesc =
+          pair.analysis_mode === "dual_tone"
+            ? `${earTag}: ${pair.f1} Hz + ${pair.f2} Hz`
+            : `${earTag}: ${pair.f1} Hz @ ${sampleRate} Hz`;
+        pairTabs.innerHTML = `<button type="button" class="btn btn-sm btn-primary dev-pair-btn" data-idx="0">${escapeHtml(modeDesc)}</button>`;
+      } else {
+        pairTabs.innerHTML = pairs
+          .map(
+            (p, i) =>
+              `<button type="button" class="btn btn-sm ${i === idx ? "btn-primary" : "btn-outline"} dev-pair-btn" data-idx="${i}">Pair ${
+                p.pair_index
+              }: ${p.f2} Hz</button>`
+          )
+          .join("");
+      }
     }
 
     if (metricsEl) {
@@ -537,21 +786,50 @@ function renderSpectrumAndWaveform() {
           ? `<span class="badge badge-danger">${pair.clipped_samples} Clipped</span>`
           : `<span class="badge badge-success">0 Clipped</span>`;
       const rejectBadge =
-        pair.segments_used === 0
+        !isBenchRun && pair.segments_used === 0
           ? `<span class="badge badge-warning">All segments rejected (&gt; Amp Check) — raw block shown</span>`
           : "";
       const normSignalDb = Number(pair.signal_db || 0) - normOffsetDb;
+      const peakBadge =
+        typeof pair.measured_peak_hz === "number" && Number.isFinite(pair.measured_peak_hz)
+          ? `<span class="badge badge-info">Peak Freq: ${Number(pair.measured_peak_hz).toFixed(1)} Hz</span>`
+          : "";
+      const thdBadge =
+        isBenchRun && pair.analysis_mode !== "dual_tone" && typeof pair.thd_percent === "number"
+          ? `<span class="badge badge-neutral">THD: ${Number(pair.thd_percent).toFixed(2)}%</span>`
+          : "";
+      const latencyBadge =
+        typeof pair.latency_ms === "number" && Number.isFinite(pair.latency_ms) && pair.latency_ms >= 0
+          ? `<span class="badge badge-neutral">Latency: ${Number(pair.latency_ms).toFixed(1)} ms</span>`
+          : "";
+      const sigLabel =
+        isBenchRun && pair.analysis_mode !== "dual_tone"
+          ? `Fund (${pair.f1} Hz)`
+          : isBenchRun && pair.oae_bin
+            ? `2f1-f2 (${pair.oae_bin} Hz)`
+            : "Signal";
       metricsEl.innerHTML = `
+        ${peakBadge}
         <span class="badge badge-info">Peak: ${Number(pair.peak_dbfs).toFixed(1)} dBFS</span>
         <span class="badge badge-neutral">RMS: ${Number(pair.rms_dbfs).toFixed(1)} dBFS</span>
         ${clipBadge}
-        <span class="badge badge-neutral">Signal: ${normSignalDb.toFixed(1)} dB | SNR: ${Number(pair.snr_db).toFixed(1)} dB</span>
+        <span class="badge badge-neutral">${sigLabel}: ${normSignalDb.toFixed(1)} dB | SNR: ${Number(pair.snr_db).toFixed(1)} dB</span>
+        ${thdBadge}
+        ${latencyBadge}
         ${rejectBadge}
       `;
     }
 
     const wavFilename = pair.wav_file ? String(pair.wav_file).split("/").pop() : "";
-    if (wavFilename && wavAudio && wavLink) {
+    if (localAudioObjectUrl && wavAudio && wavLink) {
+      if (wavAudio.getAttribute("src") !== localAudioObjectUrl) {
+        releaseAudioElement(wavAudio);
+        wavAudio.setAttribute("src", localAudioObjectUrl);
+      }
+      wavLink.href = localAudioObjectUrl;
+      wavLink.download = data?.patient_id || "uploaded.wav";
+      wavLink.classList.remove("hidden");
+    } else if (wavFilename && wavAudio && wavLink) {
       const wavUrl = `/api/dev/wav/${encodeURIComponent(wavFilename)}`;
       if (wavAudio.getAttribute("src") !== wavUrl) {
         releaseAudioElement(wavAudio);
@@ -576,7 +854,7 @@ function renderSpectrumAndWaveform() {
   }
 
   const theme = getEffectiveTheme();
-  const renderKey = `${store.dev.selectedRunFilename}:${idx}:${sampleRate}:${theme}:${devChartMode}`;
+  const renderKey = `${store.dev.selectedRunFilename}:${idx}:${sampleRate}:${theme}:${devChartMode}:${specMinHz}:${specMaxHz}:${pair.f1}:${pair.measured_peak_hz ?? ""}`;
   if (renderKey === lastSpectrumRenderKey) return;
   lastSpectrumRenderKey = renderKey;
 
@@ -605,14 +883,21 @@ function renderSpectrumAndWaveform() {
   if (fftCanvas) {
     if (devChartMode === "bars") {
       updateOrCreateBarChart(fftCanvas, entries, colors);
-    } else if (pair.spectrum) {
-      const freqs = pair.spectrum.freqs_hz || [];
+    } else if (pair.spectrum && Array.isArray(pair.spectrum.freqs_hz) && pair.spectrum.freqs_hz.length > 0) {
+      const freqs = pair.spectrum.freqs_hz;
       const mags = pair.spectrum.magnitudes_db || [];
       const pts = freqs.map((hz, i) => ({ x: Number(hz), y: Number(mags[i]) - normOffsetDb }));
       const markers = entries
-        .filter((e) => e.hz !== null)
+        .filter((e) => e.hz !== null && e.hz > 0)
         .map((e) => ({ hz: e.hz, color: e.color }));
-      updateOrCreateFftChart(fftCanvas, pts, markers, Number(pair.noise_db || 0) - normOffsetDb, colors);
+      updateOrCreateFftChart(
+        fftCanvas,
+        pts,
+        markers,
+        Number(pair.noise_db || 0) - normOffsetDb,
+        colors,
+        { minHz: specMinHz, maxHz: specMaxHz }
+      );
     } else {
       destroyDevCanvasChart("dev-fft-canvas");
     }
@@ -672,6 +957,14 @@ function renderToneTestPanel() {
 
   resBox.classList.remove("hidden");
   const wavUrl = res.wav_filename ? `/api/dev/wav/${encodeURIComponent(res.wav_filename)}` : "";
+  const snrChip =
+    typeof res.snr_db === "number" && Number.isFinite(res.snr_db)
+      ? `<span class="badge badge-neutral">SNR: ${Number(res.snr_db).toFixed(1)} dB</span>`
+      : "";
+  const thdChip =
+    typeof res.thd_percent === "number" && Number.isFinite(res.thd_percent)
+      ? `<span class="badge badge-neutral">THD: ${Number(res.thd_percent).toFixed(2)}%</span>`
+      : "";
   resBox.innerHTML = `
     <div class="dev-metrics-row" style="margin-bottom:0.65rem;">
       <span class="badge badge-info">Peak Freq: ${Number(res.measured_peak_hz).toFixed(1)} Hz</span>
@@ -680,12 +973,15 @@ function renderToneTestPanel() {
       <span class="badge ${res.clipped_samples > 0 ? "badge-danger" : "badge-success"}">${res.clipped_samples} Clipped</span>
       <span class="badge badge-neutral">Latency: ${Number(res.latency_ms).toFixed(1)} ms</span>
       <span class="badge badge-neutral">Amp Applied: ${Number(res.amplitude_applied).toFixed(2)}</span>
+      ${snrChip}
+      ${thdChip}
     </div>
     ${
       wavUrl
         ? `<div class="wav-player-row">
              <audio controls src="${wavUrl}"></audio>
              <a class="btn btn-outline btn-sm" href="${wavUrl}" download="${escapeHtml(res.wav_filename)}">Download WAV</a>
+             <button type="button" class="btn btn-primary btn-sm dev-tone-inspect-btn" data-dev-file="${escapeHtml(res.dev_filename || "")}" data-wav-file="${escapeHtml(res.wav_filename)}" data-target-hz="${escapeHtml(res.target_hz ?? "")}">Inspect FFT &amp; Waveform</button>
            </div>`
         : ""
     }
@@ -793,7 +1089,48 @@ export function initDev() {
     fetchDevRuns({ selectLatest: true });
   });
   document.getElementById("dev-run-select").addEventListener("change", (e) => {
-    if (e.target.value) loadDevSpectrum(e.target.value);
+    const val = e.target.value;
+    if (!val) return;
+    if (val.startsWith("wav:")) {
+      analyzeSavedWav(val.slice(4), readOptionalWavFreq("dev-wav-target-hz"), readOptionalWavFreq("dev-wav-f2-hz"));
+    } else if (!val.startsWith("upload:")) {
+      loadDevSpectrum(val);
+    }
+  });
+
+  document.getElementById("btn-dev-analyze-saved")?.addEventListener("click", () => {
+    const sel = document.getElementById("dev-wav-select");
+    if (sel && sel.value) {
+      analyzeSavedWav(sel.value, readOptionalWavFreq("dev-wav-target-hz"), readOptionalWavFreq("dev-wav-f2-hz"));
+    }
+  });
+
+  const wavUploadInput = document.getElementById("dev-wav-upload");
+  document.getElementById("btn-dev-upload-wav")?.addEventListener("click", () => {
+    if (wavUploadInput) {
+      wavUploadInput.value = "";
+      wavUploadInput.click();
+    }
+  });
+  wavUploadInput?.addEventListener("change", (e) => {
+    const file = e.target?.files?.[0];
+    if (file) {
+      analyzeUploadedWav(file, readOptionalWavFreq("dev-wav-target-hz"), readOptionalWavFreq("dev-wav-f2-hz"));
+    }
+  });
+
+  document.getElementById("dev-tone-result")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".dev-tone-inspect-btn");
+    if (!btn) return;
+    const devFile = btn.dataset.devFile;
+    const wavFile = btn.dataset.wavFile;
+    const targetHz = btn.dataset.targetHz ? Number(btn.dataset.targetHz) : null;
+    if (devFile) {
+      fetchDevRuns({ preferredFilename: devFile });
+    } else if (wavFile) {
+      analyzeSavedWav(wavFile, targetHz);
+    }
+    document.getElementById("panel-dev")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
   });
 
   // Single delegated listener for pair selection tabs
@@ -850,6 +1187,11 @@ export function initDev() {
         throw new Error(body.detail || `Tone test failed (HTTP ${resp.status})`);
       }
       store.dev.toneTestResult = body;
+      if (body.dev_filename) {
+        await fetchDevRuns({ preferredFilename: body.dev_filename });
+      } else if (body.wav_filename) {
+        await analyzeSavedWav(body.wav_filename, freqHz);
+      }
     } catch (err) {
       store.dev.toneTestError = err.message;
     } finally {

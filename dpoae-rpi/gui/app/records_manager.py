@@ -203,6 +203,7 @@ class RecordsManager:
 
             summary = {
                 "filename": name,
+                "run_type": str(data.get("run_type", "screening")),
                 "session_id": str(data.get("session_id", "")),
                 "patient_id": str(data.get("patient_id", "0")),
                 "ear": str(data.get("ear", "left")),
@@ -219,6 +220,31 @@ class RecordsManager:
 
         runs.sort(key=lambda r: (r["timestamp_ms"], r["filename"]), reverse=True)
         return runs[: max(1, limit)]
+
+    def list_dev_wavs(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List stored .wav files inside results_dir sorted newest first."""
+        if not self.results_dir.exists():
+            return []
+        wavs: list[dict[str, Any]] = []
+        try:
+            entries = list(os.scandir(self.results_dir))
+        except OSError:
+            return []
+        for entry in entries:
+            name = entry.name
+            if not name.endswith(".wav") or not entry.is_file():
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            wavs.append({
+                "filename": name,
+                "size_bytes": int(st.st_size),
+                "timestamp_ms": int(st.st_mtime_ns // 1_000_000),
+            })
+        wavs.sort(key=lambda r: (r["timestamp_ms"], r["filename"]), reverse=True)
+        return wavs[: max(1, limit)]
 
     def list_records(
         self,

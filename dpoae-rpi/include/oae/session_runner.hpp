@@ -62,9 +62,22 @@ struct ToneTestResult {
     double peak_dbfs = -120.0;
     uint32_t clipped_samples = 0;
     double latency_ms = 0.0;
+    double snr_db = 0.0;
+    double thd_percent = 0.0;
     std::string wav_file;
+    std::string dev_telemetry_file;
 
     std::string to_json_line() const;
+};
+
+struct WavAnalysisOptions {
+    double target_hz = 0.0;   // <= 0 auto-detects strongest peak in [50 Hz, Nyquist]
+    double f2_hz = 0.0;       // > 0 enables dual-tone (f1/f2/2f1-f2/IMD) metrics
+    std::string channel = "wav";
+    double latency_ms = -1.0; // < 0 omits latency badge for standalone WAV files
+    double amplitude_applied = -1.0;
+    std::string wav_file;
+    std::string label;
 };
 
 class SessionRunner {
@@ -86,6 +99,26 @@ public:
     // Execute a short duplex tone playback + capture sanity check with safety ceiling
     ToneTestResult run_tone_test(const ToneTestConfig& opts,
                                  const std::atomic<bool>* stop_flag = nullptr);
+
+    // Analyze raw PCM samples and serialize a Dev Inspector JSON document
+    static std::string analyze_pcm_to_dev_json(std::span<const int16_t> samples,
+                                               uint32_t sample_rate,
+                                               const WavAnalysisOptions& opts,
+                                               double* out_peak_hz = nullptr,
+                                               double* out_snr_db = nullptr,
+                                               double* out_thd_percent = nullptr);
+
+    // Analyze an uncompressed 16-bit PCM WAV file (mono or stereo) on disk
+    static bool analyze_wav_file(const std::string& wav_path,
+                                 const WavAnalysisOptions& opts,
+                                 std::string& out_json,
+                                 std::string* error_out = nullptr);
+
+    // Load 16-bit PCM WAV file (mono or multi-channel downmixed to mono)
+    static bool load_wav(const std::string& filepath,
+                         std::vector<int16_t>& out_samples,
+                         uint32_t& out_sample_rate,
+                         std::string* error_out = nullptr);
 
     // Save 16-bit mono PCM as standard uncompressed WAV file
     static bool save_wav(const std::string& filepath,

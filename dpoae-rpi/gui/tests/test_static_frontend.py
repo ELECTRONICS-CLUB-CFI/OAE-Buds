@@ -90,6 +90,12 @@ def test_dev_tab_hidden_by_default_and_assets_present() -> None:
     assert 'id="dev-wave-canvas"' in html
     assert 'id="dev-fft-legend"' in html
     assert 'id="dev-chart-mode-tabs"' in html
+    assert 'id="dev-wav-select"' in html
+    assert 'id="dev-wav-target-hz"' in html
+    assert 'id="dev-wav-f2-hz"' in html
+    assert 'id="btn-dev-analyze-saved"' in html
+    assert 'id="dev-wav-upload"' in html
+    assert 'id="btn-dev-upload-wav"' in html
     assert 'id="dev-tone-form"' in html
     assert 'id="dev-console-log"' in html
 
@@ -99,6 +105,8 @@ def test_dev_tab_hidden_by_default_and_assets_present() -> None:
     assert "consoleLogs: []" in store_js
     assert "/api/dev/tone-test" in dev_js
     assert "/api/dev/runs" in dev_js
+    assert "/api/dev/wavs" in dev_js
+    assert "/api/dev/analyze-wav" in dev_js
     assert "/api/dev/spectrum/" in dev_js
     assert "/api/dev/wav/" in dev_js
 

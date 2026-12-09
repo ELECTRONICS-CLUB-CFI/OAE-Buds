@@ -42,6 +42,8 @@ int main(int argc, char* argv[]) {
     bool json_stream = false;
     bool dev_telemetry = false;
     bool tone_test_mode = false;
+    std::string analyze_wav_path = "";
+    bool freq_explicit = false;
     oae::session::ToneTestConfig tone_opts;
 
     std::optional<bool> override_fit_check;
@@ -76,10 +78,13 @@ int main(int argc, char* argv[]) {
             dev_telemetry = true;
         } else if (arg == "--tone-test") {
             tone_test_mode = true;
+        } else if (arg == "--analyze-wav" && i + 1 < argc) {
+            analyze_wav_path = argv[++i];
         } else if (arg == "--channel" && i + 1 < argc) {
             tone_opts.channel = argv[++i];
         } else if (arg == "--freq" && i + 1 < argc) {
             tone_opts.freq_hz = std::stod(argv[++i]);
+            freq_explicit = true;
         } else if (arg == "--f2" && i + 1 < argc) {
             tone_opts.f2_hz = std::stod(argv[++i]);
         } else if (arg == "--duration" && i + 1 < argc) {
@@ -126,6 +131,7 @@ int main(int argc, char* argv[]) {
                       << "  --json-stream        Output NDJSON events to stdout with explicit flush\n"
                       << "  --dev-telemetry      Emit audio health stats & write FFT/envelope sidecar JSON\n"
                       << "  --tone-test          Run duplex playback/capture sanity check bench test\n"
+                      << "  --analyze-wav <path> Analyze an existing 16-bit PCM WAV file and output FFT/waveform JSON\n"
                       << "  --channel <l|r|both> Tone-test channel routing (default: left)\n"
                       << "  --freq <hz>          Tone-test primary frequency in Hz (default: 1000)\n"
                       << "  --f2 <hz>            Optional secondary frequency in Hz for dual-tone test\n"
@@ -140,6 +146,24 @@ int main(int argc, char* argv[]) {
                       << "  --help, -h           Show this help message\n";
             return 0;
         }
+    }
+
+    if (!analyze_wav_path.empty()) {
+        oae::session::WavAnalysisOptions wav_opts;
+        wav_opts.target_hz = freq_explicit ? tone_opts.freq_hz : 0.0;
+        wav_opts.f2_hz = tone_opts.f2_hz;
+        std::string json_out;
+        std::string wav_err;
+        if (!oae::session::SessionRunner::analyze_wav_file(analyze_wav_path, wav_opts, json_out, &wav_err)) {
+            if (json_stream) {
+                std::cout << "{\"event\": \"error\", \"message\": \"" << wav_err << "\"}\n" << std::flush;
+            } else {
+                std::cerr << "[ERROR] " << wav_err << "\n";
+            }
+            return 1;
+        }
+        std::cout << json_out << std::flush;
+        return 0;
     }
 
     std::string err;

@@ -1,6 +1,7 @@
 #include "oae/session_runner.hpp"
 #include "oae/signal_gen.hpp"
 #include "oae/calibrator.hpp"
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -49,6 +50,123 @@ bool SessionRunner::save_wav(const std::string& filepath,
     out.write(reinterpret_cast<const char*>(&subchunk2_size), 4);
     out.write(reinterpret_cast<const char*>(samples.data()), subchunk2_size);
 
+    return true;
+}
+
+static uint16_t read_u16_le(const unsigned char* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+static uint32_t read_u32_le(const unsigned char* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool SessionRunner::load_wav(const std::string& filepath,
+                             std::vector<int16_t>& out_samples,
+                             uint32_t& out_sample_rate,
+                             std::string* error_out) {
+    out_samples.clear();
+    out_sample_rate = 0;
+
+    std::ifstream in(filepath, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) {
+        if (error_out) *error_out = "Unable to open WAV file: " + filepath;
+        return false;
+    }
+
+    std::streamsize file_size = in.tellg();
+    if (file_size < 44) {
+        if (error_out) *error_out = "WAV file too small or invalid header.";
+        return false;
+    }
+    if (file_size > 64 * 1024 * 1024) {
+        if (error_out) *error_out = "WAV file exceeds 64 MB limit.";
+        return false;
+    }
+
+    in.seekg(0, std::ios::beg);
+    std::vector<unsigned char> buf(static_cast<size_t>(file_size));
+    if (!in.read(reinterpret_cast<char*>(buf.data()), file_size)) {
+        if (error_out) *error_out = "Failed to read WAV file bytes.";
+        return false;
+    }
+
+    if (std::memcmp(buf.data(), "RIFF", 4) != 0 || std::memcmp(buf.data() + 8, "WAVE", 4) != 0) {
+        if (error_out) *error_out = "Not a valid RIFF/WAVE file.";
+        return false;
+    }
+
+    bool found_fmt = false;
+    bool found_data = false;
+    uint16_t audio_format = 0;
+    uint16_t num_channels = 0;
+    uint32_t sample_rate = 0;
+    uint16_t bits_per_sample = 0;
+    size_t data_offset = 0;
+    uint32_t data_size = 0;
+
+    size_t pos = 12;
+    while (pos + 8 <= buf.size()) {
+        const unsigned char* hdr = buf.data() + pos;
+        uint32_t chunk_size = read_u32_le(hdr + 4);
+        size_t payload_pos = pos + 8;
+        if (payload_pos > buf.size()) break;
+        uint32_t safe_size = static_cast<uint32_t>(std::min<size_t>(chunk_size, buf.size() - payload_pos));
+
+        if (std::memcmp(hdr, "fmt ", 4) == 0 && safe_size >= 16) {
+            audio_format = read_u16_le(buf.data() + payload_pos);
+            num_channels = read_u16_le(buf.data() + payload_pos + 2);
+            sample_rate = read_u32_le(buf.data() + payload_pos + 4);
+            bits_per_sample = read_u16_le(buf.data() + payload_pos + 14);
+            found_fmt = true;
+        } else if (std::memcmp(hdr, "data", 4) == 0) {
+            data_offset = payload_pos;
+            data_size = safe_size;
+            found_data = true;
+            break;
+        }
+
+        size_t step = 8 + static_cast<size_t>(chunk_size) + (chunk_size & 1u);
+        if (step < 8 || pos + step <= pos) break;
+        pos += step;
+    }
+
+    if (!found_fmt || !found_data) {
+        if (error_out) *error_out = "WAV file missing 'fmt ' or 'data' chunk.";
+        return false;
+    }
+    if (audio_format != 1 || bits_per_sample != 16) {
+        if (error_out) *error_out = "Only uncompressed 16-bit PCM WAV files are supported.";
+        return false;
+    }
+    if (num_channels == 0 || num_channels > 8 || sample_rate < 8000 || sample_rate > 192000) {
+        if (error_out) *error_out = "Unsupported WAV channel count or sample rate.";
+        return false;
+    }
+
+    size_t bytes_per_frame = static_cast<size_t>(num_channels) * 2;
+    size_t total_frames = data_size / bytes_per_frame;
+    if (total_frames == 0) {
+        if (error_out) *error_out = "WAV 'data' chunk contains zero audio frames.";
+        return false;
+    }
+
+    out_samples.resize(total_frames);
+    const unsigned char* pcm = buf.data() + data_offset;
+    for (size_t i = 0; i < total_frames; ++i) {
+        int32_t accum = 0;
+        for (uint16_t ch = 0; ch < num_channels; ++ch) {
+            size_t idx = i * bytes_per_frame + static_cast<size_t>(ch) * 2;
+            int16_t val = static_cast<int16_t>(read_u16_le(pcm + idx));
+            accum += val;
+        }
+        out_samples[i] = static_cast<int16_t>(accum / static_cast<int32_t>(num_channels));
+    }
+
+    out_sample_rate = sample_rate;
     return true;
 }
 
@@ -519,8 +637,285 @@ std::string ToneTestResult::to_json_line() const {
        << ", \"peak_dbfs\": " << std::fixed << std::setprecision(1) << peak_dbfs
        << ", \"clipped_samples\": " << clipped_samples
        << ", \"latency_ms\": " << std::fixed << std::setprecision(1) << latency_ms
-       << ", \"wav_file\": \"" << escape_json(wav_file) << "\"}";
+       << ", \"snr_db\": " << std::fixed << std::setprecision(1) << snr_db
+       << ", \"thd_percent\": " << std::fixed << std::setprecision(2) << thd_percent
+       << ", \"wav_file\": \"" << escape_json(wav_file) << "\"";
+    if (!dev_telemetry_file.empty()) {
+        ss << ", \"dev_file\": \"" << escape_json(dev_telemetry_file) << "\"";
+    }
+    ss << "}";
     return ss.str();
+}
+
+static std::vector<double> compute_bench_power_spectrum(std::span<const int16_t> samples, uint32_t fs) {
+    if (samples.empty() || fs == 0) {
+        return {};
+    }
+    size_t offset = (samples.size() > fs / 2) ? (fs / 10) : 0;
+    size_t avail = (samples.size() > offset) ? (samples.size() - offset) : samples.size();
+    size_t num_blocks = std::max<size_t>(1, avail / fs);
+    size_t half_n = static_cast<size_t>(fs) / 2 + 1;
+    std::vector<double> avg_power(half_n, 0.0);
+
+    for (size_t blk = 0; blk < num_blocks; ++blk) {
+        std::vector<double> fft_in(fs, 0.0);
+        size_t start = offset + blk * fs;
+        size_t copy_len = std::min<size_t>(fs, samples.size() - start);
+        for (size_t i = 0; i < copy_len; ++i) {
+            fft_in[i] = static_cast<double>(samples[start + i]);
+        }
+        auto block_pwr = dsp::compute_power_spectrum(fft_in);
+        for (size_t b = 0; b < half_n && b < block_pwr.size(); ++b) {
+            avg_power[b] += block_pwr[b] / static_cast<double>(num_blocks);
+        }
+    }
+    return avg_power;
+}
+
+std::string SessionRunner::analyze_pcm_to_dev_json(std::span<const int16_t> samples,
+                                                   uint32_t sample_rate,
+                                                   const WavAnalysisOptions& opts,
+                                                   double* out_peak_hz,
+                                                   double* out_snr_db,
+                                                   double* out_thd_percent) {
+    uint32_t fs = (sample_rate > 0) ? sample_rate : 48000;
+    auto health = dsp::compute_audio_health(samples);
+    auto waveform = dsp::compute_waveform_envelope(samples, 500);
+    auto spec_power = compute_bench_power_spectrum(samples, fs);
+
+    auto bin_power_db = [](const std::vector<double>& pwr, uint32_t bin) -> double {
+        if (bin < pwr.size()) {
+            return 10.0 * std::log10(std::max(pwr[bin], 1e-12));
+        }
+        return -120.0;
+    };
+
+    uint32_t nyquist_bin = static_cast<uint32_t>(spec_power.size() > 1 ? spec_power.size() - 1 : 0);
+    uint32_t best_bin = 0;
+    double best_pwr = -1.0;
+    for (uint32_t b = 50; b <= nyquist_bin; ++b) {
+        if (spec_power[b] > best_pwr) {
+            best_pwr = spec_power[b];
+            best_bin = b;
+        }
+    }
+    double measured_peak_hz = static_cast<double>(best_bin);
+
+    auto clamp_bin = [&](double hz) -> uint32_t {
+        return static_cast<uint32_t>(std::clamp<long long>(
+            std::llround(hz), 1LL, std::max<long long>(1LL, nyquist_bin)));
+    };
+    auto is_harmonic_pair = [](uint32_t a, uint32_t b) -> bool {
+        uint32_t lo = std::min(a, b);
+        uint32_t hi = std::max(a, b);
+        if (lo == 0) return false;
+        for (uint32_t k = 2; k <= 6; ++k) {
+            uint32_t harm = k * lo;
+            if (hi >= harm - 5 && hi <= harm + 5) return true;
+        }
+        return false;
+    };
+
+    bool is_dual_tone = false;
+    uint32_t f1 = 1000;
+    uint32_t f2 = 0;
+
+    if (opts.target_hz > 0.0 && opts.f2_hz > 0.0) {
+        f1 = clamp_bin(opts.target_hz);
+        f2 = clamp_bin(opts.f2_hz);
+        is_dual_tone = (f1 != f2);
+        if (!is_dual_tone) f2 = 0;
+    } else if (opts.f2_hz > 0.0) {
+        uint32_t a = (best_bin > 0) ? best_bin : std::min<uint32_t>(1000u, std::max<uint32_t>(1u, nyquist_bin));
+        uint32_t b = clamp_bin(opts.f2_hz);
+        if (a != b) {
+            is_dual_tone = true;
+            f1 = std::min(a, b);
+            f2 = std::max(a, b);
+        } else {
+            f1 = a;
+        }
+    } else if (opts.target_hz > 0.0) {
+        f1 = clamp_bin(opts.target_hz);
+    } else {
+        f1 = (best_bin > 0) ? best_bin : std::min<uint32_t>(1000u, std::max<uint32_t>(1u, nyquist_bin));
+        if (best_bin > 0 && best_pwr > 0.0) {
+            uint32_t second_bin = 0;
+            double second_pwr = -1.0;
+            double min_rel_pwr = best_pwr * 0.01; // within -20 dB of primary peak
+            for (uint32_t b = 150; b <= nyquist_bin; ++b) {
+                long long diff = static_cast<long long>(b) - static_cast<long long>(best_bin);
+                if (std::abs(diff) <= 15) continue;
+                if (spec_power[b] < min_rel_pwr || spec_power[b] <= second_pwr) continue;
+                if (is_harmonic_pair(best_bin, b)) continue;
+                second_pwr = spec_power[b];
+                second_bin = b;
+            }
+            if (second_bin > 0 &&
+                dsp::calc_snr(spec_power, fs, best_bin).snr_db >= 15.0 &&
+                dsp::calc_snr(spec_power, fs, second_bin).snr_db >= 15.0) {
+                is_dual_tone = true;
+                f1 = std::min(best_bin, second_bin);
+                f2 = std::max(best_bin, second_bin);
+            }
+        }
+    }
+
+    uint32_t oae_bin = 0;
+    uint32_t imd_bin = 0;
+    uint32_t h2_bin = 0;
+    uint32_t h3_bin = 0;
+    double signal_db = 0.0;
+    double noise_db = 0.0;
+    double snr_db = 0.0;
+    double f1_db = -120.0;
+    double f2_db = -120.0;
+    double imd_db = -120.0;
+    double h2_db = -120.0;
+    double h3_db = -120.0;
+    double thd_percent = 0.0;
+
+    if (is_dual_tone) {
+        oae_bin = (2u * f1 > f2 && (2u * f1 - f2) <= nyquist_bin) ? (2u * f1 - f2) : 0u;
+        imd_bin = (2u * f2 > f1 && (2u * f2 - f1) <= nyquist_bin) ? (2u * f2 - f1) : 0u;
+
+        auto snr_res = dsp::calc_snr(spec_power, fs, oae_bin > 0 ? oae_bin : f1);
+        signal_db = snr_res.signal_db;
+        noise_db = snr_res.noise_db;
+        snr_db = snr_res.snr_db;
+        f1_db = bin_power_db(spec_power, f1);
+        f2_db = bin_power_db(spec_power, f2);
+        imd_db = (imd_bin > 0) ? bin_power_db(spec_power, imd_bin) : -120.0;
+    } else {
+        auto snr_res = dsp::calc_snr(spec_power, fs, f1);
+        signal_db = snr_res.signal_db;
+        noise_db = snr_res.noise_db;
+        snr_db = snr_res.snr_db;
+        f1_db = signal_db;
+
+        if (2u * f1 <= nyquist_bin) {
+            h2_bin = 2u * f1;
+            h2_db = bin_power_db(spec_power, h2_bin);
+        }
+        if (3u * f1 <= nyquist_bin) {
+            h3_bin = 3u * f1;
+            h3_db = bin_power_db(spec_power, h3_bin);
+        }
+
+        double fund_pwr = (f1 < spec_power.size()) ? spec_power[f1] : 0.0;
+        if (fund_pwr > 1e-6) {
+            double harm_sum = 0.0;
+            for (uint32_t k = 2; k <= 5; ++k) {
+                uint32_t hk = k * f1;
+                if (hk <= nyquist_bin && hk < spec_power.size()) {
+                    harm_sum += spec_power[hk];
+                }
+            }
+            thd_percent = std::min(999.9, 100.0 * std::sqrt(harm_sum / fund_pwr));
+        }
+    }
+
+    double max_interest_hz = static_cast<double>(std::max({f1, f2, h3_bin, best_bin}));
+    double max_hz = std::min(static_cast<double>(fs) / 2.0, std::max(10000.0, max_interest_hz * 1.15));
+    double min_hz = std::min(50.0, max_hz * 0.1);
+    auto spectrum = dsp::decimate_spectrum_db(spec_power, fs, min_hz, max_hz, 512);
+
+    if (out_peak_hz) *out_peak_hz = measured_peak_hz;
+    if (out_snr_db) *out_snr_db = snr_db;
+    if (out_thd_percent) *out_thd_percent = thd_percent;
+
+    std::string run_type = opts.latency_ms >= 0.0 ? "tone_test" : "wav_analysis";
+    std::string patient_label = opts.label;
+    if (patient_label.empty()) {
+        std::ostringstream lbl;
+        if (run_type == "tone_test") {
+            lbl << "Tone Test " << std::fixed << std::setprecision(0) << f1;
+            if (is_dual_tone) lbl << "+" << f2;
+            lbl << " Hz";
+        } else {
+            lbl << "WAV Analysis " << std::fixed << std::setprecision(0) << measured_peak_hz << " Hz";
+        }
+        patient_label = lbl.str();
+    }
+
+    std::ostringstream ss;
+    ss << "{\n";
+    ss << "  \"run_type\": \"" << escape_json(run_type) << "\",\n";
+    ss << "  \"session_id\": \"" << escape_json(run_type) << "\",\n";
+    ss << "  \"patient_id\": \"" << escape_json(patient_label) << "\",\n";
+    ss << "  \"ear\": \"" << escape_json(opts.channel) << "\",\n";
+    ss << "  \"sample_rate\": " << fs << ",\n";
+    ss << "  \"pairs\": [\n";
+    ss << "    {\n";
+    ss << "      \"pair_index\": 1,\n";
+    ss << "      \"analysis_mode\": \"" << (is_dual_tone ? "dual_tone" : "single_tone") << "\",\n";
+    ss << "      \"f1\": " << f1 << ",\n";
+    ss << "      \"f2\": " << f2 << ",\n";
+    ss << "      \"oae_bin\": " << oae_bin << ",\n";
+    ss << "      \"imd_bin\": " << imd_bin << ",\n";
+    ss << "      \"h2_bin\": " << h2_bin << ",\n";
+    ss << "      \"h3_bin\": " << h3_bin << ",\n";
+    ss << "      \"measured_peak_hz\": " << std::fixed << std::setprecision(1) << measured_peak_hz << ",\n";
+    ss << "      \"signal_db\": " << std::fixed << std::setprecision(1) << signal_db << ",\n";
+    ss << "      \"noise_db\": " << std::fixed << std::setprecision(1) << noise_db << ",\n";
+    ss << "      \"snr_db\": " << std::fixed << std::setprecision(1) << snr_db << ",\n";
+    ss << "      \"f1_db\": " << std::fixed << std::setprecision(1) << f1_db << ",\n";
+    ss << "      \"f2_db\": " << std::fixed << std::setprecision(1) << f2_db << ",\n";
+    ss << "      \"imd_db\": " << std::fixed << std::setprecision(1) << imd_db << ",\n";
+    ss << "      \"h2_db\": " << std::fixed << std::setprecision(1) << h2_db << ",\n";
+    ss << "      \"h3_db\": " << std::fixed << std::setprecision(1) << h3_db << ",\n";
+    ss << "      \"thd_percent\": " << std::fixed << std::setprecision(2) << thd_percent << ",\n";
+    if (opts.latency_ms >= 0.0) {
+        ss << "      \"latency_ms\": " << std::fixed << std::setprecision(1) << opts.latency_ms << ",\n";
+    }
+    if (opts.amplitude_applied >= 0.0) {
+        ss << "      \"amplitude_applied\": " << std::fixed << std::setprecision(3) << opts.amplitude_applied << ",\n";
+    }
+    ss << "      \"segments_used\": 1,\n";
+    ss << "      \"segments_rejected\": 0,\n";
+    ss << "      \"peak_dbfs\": " << std::fixed << std::setprecision(1) << health.peak_dbfs << ",\n";
+    ss << "      \"rms_dbfs\": " << std::fixed << std::setprecision(1) << health.rms_dbfs << ",\n";
+    ss << "      \"clipped_samples\": " << health.clipped_samples << ",\n";
+    ss << "      \"wav_file\": \"" << escape_json(opts.wav_file) << "\",\n";
+    ss << "      \"spectrum\": {\n";
+    ss << "        \"freqs_hz\": [";
+    for (size_t k = 0; k < spectrum.freqs_hz.size(); ++k) {
+        ss << std::fixed << std::setprecision(1) << spectrum.freqs_hz[k]
+           << (k + 1 < spectrum.freqs_hz.size() ? ", " : "");
+    }
+    ss << "],\n        \"magnitudes_db\": [";
+    for (size_t k = 0; k < spectrum.magnitudes_db.size(); ++k) {
+        ss << std::fixed << std::setprecision(1) << spectrum.magnitudes_db[k]
+           << (k + 1 < spectrum.magnitudes_db.size() ? ", " : "");
+    }
+    ss << "]\n      },\n      \"waveform\": {\n        \"min\": [";
+    for (size_t k = 0; k < waveform.min_vals.size(); ++k) {
+        ss << waveform.min_vals[k] << (k + 1 < waveform.min_vals.size() ? ", " : "");
+    }
+    ss << "],\n        \"max\": [";
+    for (size_t k = 0; k < waveform.max_vals.size(); ++k) {
+        ss << waveform.max_vals[k] << (k + 1 < waveform.max_vals.size() ? ", " : "");
+    }
+    ss << "]\n      }\n    }\n  ]\n}\n";
+    return ss.str();
+}
+
+bool SessionRunner::analyze_wav_file(const std::string& wav_path,
+                                     const WavAnalysisOptions& opts,
+                                     std::string& out_json,
+                                     std::string* error_out) {
+    std::vector<int16_t> samples;
+    uint32_t sample_rate = 0;
+    if (!load_wav(wav_path, samples, sample_rate, error_out)) {
+        return false;
+    }
+
+    WavAnalysisOptions local_opts = opts;
+    if (local_opts.wav_file.empty()) {
+        local_opts.wav_file = wav_path;
+    }
+    out_json = analyze_pcm_to_dev_json(samples, sample_rate, local_opts);
+    return true;
 }
 
 ToneTestResult SessionRunner::run_tone_test(const ToneTestConfig& opts,
@@ -569,12 +964,14 @@ ToneTestResult SessionRunner::run_tone_test(const ToneTestConfig& opts,
         return res;
     }
 
-    // Save captured WAV
+    // Save captured WAV and sidecar Dev Inspector JSON
+    std::string base_path;
     if (!opts.output_dir.empty()) {
         std::filesystem::create_directories(opts.output_dir);
         uint64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        res.wav_file = opts.output_dir + "/tone-test-" + std::to_string(now_ms) + ".wav";
+        base_path = opts.output_dir + "/tone-test-" + std::to_string(now_ms);
+        res.wav_file = base_path + ".wav";
         save_wav(res.wav_file, rx_mono, fs);
     }
 
@@ -599,25 +996,31 @@ ToneTestResult SessionRunner::run_tone_test(const ToneTestConfig& opts,
         }
     }
 
-    // Measure peak frequency on up to 1s steady-state window (padded to fs for 1 Hz resolution)
-    size_t offset = (rx_mono.size() > fs / 2) ? (fs / 10) : 0;
-    size_t avail = (rx_mono.size() > offset) ? (rx_mono.size() - offset) : rx_mono.size();
-    size_t win = std::min(static_cast<size_t>(fs), avail);
-    std::vector<double> fft_in(fs, 0.0);
-    for (size_t i = 0; i < win; ++i) {
-        fft_in[i] = static_cast<double>(rx_mono[offset + i]);
-    }
-    auto pwr = dsp::compute_power_spectrum(fft_in);
-    size_t best_bin = 0;
-    double best_pwr = -1.0;
-    size_t max_bin = std::min(static_cast<size_t>(12000), pwr.size() - 1);
-    for (size_t b = 50; b <= max_bin; ++b) {
-        if (pwr[b] > best_pwr) {
-            best_pwr = pwr[b];
-            best_bin = b;
+    WavAnalysisOptions analysis_opts;
+    analysis_opts.target_hz = (res.channel == "right" && res.f2_hz > 0.0) ? res.f2_hz : res.target_hz;
+    analysis_opts.f2_hz = (res.channel == "both") ? res.f2_hz : 0.0;
+    analysis_opts.channel = res.channel;
+    analysis_opts.latency_ms = res.latency_ms;
+    analysis_opts.amplitude_applied = res.amplitude_applied;
+    analysis_opts.wav_file = res.wav_file;
+
+    double peak_hz = 0.0;
+    double snr_db = 0.0;
+    double thd_pct = 0.0;
+    std::string sidecar_json = analyze_pcm_to_dev_json(
+        rx_mono, fs, analysis_opts, &peak_hz, &snr_db, &thd_pct);
+    res.measured_peak_hz = peak_hz;
+    res.snr_db = snr_db;
+    res.thd_percent = thd_pct;
+
+    if (!base_path.empty()) {
+        std::string dev_path = base_path + "-dev.json";
+        std::ofstream dev_out(dev_path);
+        if (dev_out.is_open()) {
+            dev_out << sidecar_json;
+            res.dev_telemetry_file = dev_path;
         }
     }
-    res.measured_peak_hz = static_cast<double>(best_bin);
 
     if (opts.json_stream) {
         std::cout << res.to_json_line() << "\n" << std::flush;
@@ -625,6 +1028,8 @@ ToneTestResult SessionRunner::run_tone_test(const ToneTestConfig& opts,
         std::cout << "[TONE TEST] channel=" << res.channel
                   << " | target=" << res.target_hz << " Hz"
                   << " | peak=" << res.measured_peak_hz << " Hz"
+                  << " | snr=" << res.snr_db << " dB"
+                  << " | thd=" << res.thd_percent << "%"
                   << " | rms=" << res.rms_dbfs << " dBFS"
                   << " | peak=" << res.peak_dbfs << " dBFS"
                   << " | clipped=" << res.clipped_samples

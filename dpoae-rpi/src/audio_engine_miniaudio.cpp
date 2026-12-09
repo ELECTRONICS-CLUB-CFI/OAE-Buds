@@ -9,6 +9,7 @@
 #include <chrono>
 #include <atomic>
 #include <algorithm>
+#include <mutex>
 
 #if __has_include("miniaudio.h")
 #define MINIAUDIO_IMPLEMENTATION
@@ -28,10 +29,20 @@ public:
               uint32_t channels_tx = 2,
               uint32_t channels_rx = 1,
               const std::string& device_name = "") override {
+        close();
+
         sample_rate_ = sample_rate;
         channels_tx_ = channels_tx;
         channels_rx_ = channels_rx;
         device_name_ = device_name;
+
+        std::string lower_dev = to_lower_str(device_name_);
+        if (!lower_dev.empty() &&
+            (lower_dev.find("plughw") != std::string::npos || lower_dev.rfind("plug:", 0) == 0)) {
+            std::cerr << "[ERROR] Refusing ALSA plug/resampling device '" << device_name_
+                      << "'. Exclusive hw: mode at native " << sample_rate_ << " Hz is required.\n";
+            return false;
+        }
 
         if (ma_context_init(nullptr, 0, nullptr, &context_) != MA_SUCCESS) {
             std::cerr << "[ERROR] Failed to initialize miniaudio context.\n";
@@ -40,16 +51,48 @@ public:
 
         context_initialized_ = true;
         resolve_audio_devices();
+
+        if (!has_playback_id_ || !has_capture_id_) {
+            std::cerr << "[ERROR] No exclusive hw: duplex audio device resolved (no plughw/default fallback).\n";
+            close();
+            return false;
+        }
+
+        if (!init_duplex_device()) {
+            close();
+            return false;
+        }
+
+        if (ma_device_start(&device_) != MA_SUCCESS) {
+            std::cerr << "[ERROR] Failed to start exclusive hw duplex audio device.\n";
+            ma_device_uninit(&device_);
+            close();
+            return false;
+        }
+
+        device_started_ = true;
         return true;
     }
 
     void stop() override {
-        // Async-signal-safe: wake polling loops; main thread stops and uninits device.
-        stop_requested_.store(true);
-        streaming_keep_running_.store(false);
+        // Async-signal-safe: wake polling loops; wait loop returns device to Idle (zeros).
+        stop_requested_.store(true, std::memory_order_release);
+        active_done_.store(true, std::memory_order_release);
     }
 
     void close() override {
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex_);
+            stream_state_ = StreamState::Idle;
+            tx_ptr_ = nullptr;
+            tx_frames_remaining_ = 0;
+            rx_ptr_ = nullptr;
+            rx_frames_remaining_ = 0;
+            tx_loop_ptr_ = nullptr;
+            tx_loop_frames_ = 0;
+            tx_loop_idx_ = 0;
+            on_rx_chunk_ = nullptr;
+        }
         if (device_started_) {
             ma_device_stop(&device_);
             ma_device_uninit(&device_);
@@ -63,63 +106,73 @@ public:
 
     void run_duplex_fixed(std::span<const int16_t> tx_stereo,
                           std::span<int16_t> rx_mono) override {
-        stop_requested_ = false;
-        if (!context_initialized_) {
-            open(sample_rate_, channels_tx_, channels_rx_, device_name_);
+        stop_requested_.store(false, std::memory_order_relaxed);
+        if (!device_started_) {
+            if (!open(sample_rate_, channels_tx_, channels_rx_, device_name_)) {
+                std::fill(rx_mono.begin(), rx_mono.end(), 0);
+                return;
+            }
         }
 
-        tx_ptr_ = tx_stereo.data();
-        tx_frames_remaining_ = tx_stereo.size() / channels_tx_;
-        rx_ptr_ = rx_mono.data();
-        rx_frames_remaining_ = rx_mono.size() / channels_rx_;
-        streaming_mode_ = false;
-
-        if (!init_duplex_device()) {
-            return;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex_);
+            tx_ptr_ = tx_stereo.data();
+            tx_frames_remaining_ = tx_stereo.size() / channels_tx_;
+            rx_ptr_ = rx_mono.data();
+            rx_frames_remaining_ = rx_mono.size() / channels_rx_;
+            active_done_.store(false, std::memory_order_release);
+            stream_state_ = StreamState::Fixed;
         }
 
-        device_started_ = true;
-        ma_device_start(&device_);
-
-        // Wait until all rx frames are captured or stop requested
-        while (rx_frames_remaining_ > 0 && !stop_requested_) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // Wait until all rx frames are captured or stop requested (device stays open)
+        while (!active_done_.load(std::memory_order_acquire) &&
+               !stop_requested_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 
-        ma_device_stop(&device_);
-        ma_device_uninit(&device_);
-        device_started_ = false;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex_);
+            stream_state_ = StreamState::Idle;
+            tx_ptr_ = nullptr;
+            tx_frames_remaining_ = 0;
+            rx_ptr_ = nullptr;
+            rx_frames_remaining_ = 0;
+        }
     }
 
     void run_duplex_streaming(
         std::span<const int16_t> tx_stereo_loop,
         std::function<bool(std::span<const int16_t>)> on_rx_chunk) override {
-        stop_requested_ = false;
-        if (!context_initialized_) {
-            open(sample_rate_, channels_tx_, channels_rx_, device_name_);
+        stop_requested_.store(false, std::memory_order_relaxed);
+        if (!device_started_) {
+            if (!open(sample_rate_, channels_tx_, channels_rx_, device_name_)) {
+                return;
+            }
         }
 
-        tx_loop_ptr_ = tx_stereo_loop.data();
-        tx_loop_frames_ = tx_stereo_loop.size() / channels_tx_;
-        tx_loop_idx_ = 0;
-        on_rx_chunk_ = std::move(on_rx_chunk);
-        streaming_mode_ = true;
-        streaming_keep_running_ = true;
-
-        if (!init_duplex_device()) {
-            return;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex_);
+            tx_loop_ptr_ = tx_stereo_loop.data();
+            tx_loop_frames_ = tx_stereo_loop.size() / channels_tx_;
+            tx_loop_idx_ = 0;
+            on_rx_chunk_ = std::move(on_rx_chunk);
+            active_done_.store(false, std::memory_order_release);
+            stream_state_ = StreamState::Streaming;
         }
 
-        device_started_ = true;
-        ma_device_start(&device_);
-
-        while (streaming_keep_running_.load() && !stop_requested_.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        while (!active_done_.load(std::memory_order_acquire) &&
+               !stop_requested_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 
-        ma_device_stop(&device_);
-        ma_device_uninit(&device_);
-        device_started_ = false;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex_);
+            stream_state_ = StreamState::Idle;
+            tx_loop_ptr_ = nullptr;
+            tx_loop_frames_ = 0;
+            tx_loop_idx_ = 0;
+            on_rx_chunk_ = nullptr;
+        }
     }
 
 private:
@@ -237,11 +290,11 @@ private:
         config.sampleRate = sample_rate_;
         config.playback.format = ma_format_s16;
         config.playback.channels = channels_tx_;
-        config.playback.pDeviceID = has_playback_id_ ? &playback_id_ : nullptr;
+        config.playback.pDeviceID = &playback_id_;
         config.playback.shareMode = ma_share_mode_exclusive;
         config.capture.format = ma_format_s16;
         config.capture.channels = channels_rx_;
-        config.capture.pDeviceID = has_capture_id_ ? &capture_id_ : nullptr;
+        config.capture.pDeviceID = &capture_id_;
         config.capture.shareMode = ma_share_mode_exclusive;
         config.dataCallback = data_callback;
         config.pUserData = this;
@@ -250,52 +303,37 @@ private:
         config.alsa.noAutoChannels = MA_TRUE;
         config.alsa.noAutoResample = MA_TRUE;
 
-        if (ma_device_init(&context_, &config, &device_) == MA_SUCCESS) {
-            return true;
+        if (ma_device_init(&context_, &config, &device_) != MA_SUCCESS) {
+            std::cerr << "[ERROR] Failed to initialize exclusive hw duplex audio device at "
+                      << sample_rate_ << " Hz (noAutoResample=1, no plughw fallback; playback='"
+                      << playback_id_.alsa << "', capture='" << capture_id_.alsa << "').\n";
+            return false;
         }
 
-        // Fallback: retry via ALSA plughw (handles hardware channel/format differences)
-        if (detected_alsa_card_ >= 0 || (has_playback_id_ && playback_id_.alsa[0] == ':')) {
-            ma_device_id plug_pb{};
-            ma_device_id plug_cap{};
-            if (detected_alsa_card_ >= 0) {
-                std::snprintf(plug_pb.alsa, sizeof(plug_pb.alsa), "plughw:%d,0", detected_alsa_card_);
-                std::snprintf(plug_cap.alsa, sizeof(plug_cap.alsa), "plughw:%d,0", detected_alsa_card_);
-            } else {
-                std::snprintf(plug_pb.alsa, sizeof(plug_pb.alsa), "plughw%.248s", playback_id_.alsa);
-                if (has_capture_id_ && capture_id_.alsa[0] == ':') {
-                    std::snprintf(plug_cap.alsa, sizeof(plug_cap.alsa), "plughw%.248s", capture_id_.alsa);
-                } else {
-                    plug_cap = capture_id_;
-                }
-            }
-            config.playback.pDeviceID = &plug_pb;
-            config.capture.pDeviceID = &plug_cap;
-            config.playback.shareMode = ma_share_mode_shared;
-            config.capture.shareMode = ma_share_mode_shared;
-            config.alsa.noAutoFormat = MA_FALSE;
-            config.alsa.noAutoChannels = MA_FALSE;
-            config.alsa.noAutoResample = MA_FALSE;
-
-            if (ma_device_init(&context_, &config, &device_) == MA_SUCCESS) {
-                return true;
-            }
+        if (device_.sampleRate != sample_rate_) {
+            std::cerr << "[ERROR] Hardware opened at unexpected sample rate " << device_.sampleRate
+                      << " Hz instead of native " << sample_rate_ << " Hz.\n";
+            ma_device_uninit(&device_);
+            return false;
         }
-
-        std::cerr << "[ERROR] Failed to initialize duplex audio device";
-        if (has_playback_id_) {
-            std::cerr << " (playback='" << playback_id_.alsa << "', capture='" << capture_id_.alsa << "')";
-        }
-        std::cerr << ".\n";
-        return false;
+        return true;
     }
+
     static void data_callback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount) {
         auto* engine = static_cast<MiniaudioEngine*>(pDevice->pUserData);
+        std::lock_guard<std::mutex> lock(engine->cb_mutex_);
+
+        if (engine->stream_state_ == StreamState::Idle) {
+            if (pOutput) {
+                std::memset(pOutput, 0, frameCount * engine->channels_tx_ * sizeof(int16_t));
+            }
+            return;
+        }
 
         // 1. Playback Handling
         if (pOutput) {
             int16_t* out = static_cast<int16_t*>(pOutput);
-            if (!engine->streaming_mode_) {
+            if (engine->stream_state_ == StreamState::Fixed) {
                 ma_uint32 frames_to_write = std::min(frameCount, static_cast<ma_uint32>(engine->tx_frames_remaining_));
                 if (frames_to_write > 0 && engine->tx_ptr_) {
                     std::memcpy(out, engine->tx_ptr_, frames_to_write * engine->channels_tx_ * sizeof(int16_t));
@@ -309,13 +347,19 @@ private:
             } else {
                 // Looped playback
                 ma_uint32 written = 0;
-                while (written < frameCount && engine->tx_loop_frames_ > 0) {
-                    ma_uint32 chunk = std::min(frameCount - written, static_cast<ma_uint32>(engine->tx_loop_frames_ - engine->tx_loop_idx_));
+                while (written < frameCount && engine->tx_loop_frames_ > 0 && engine->tx_loop_ptr_) {
+                    ma_uint32 chunk = std::min(
+                        frameCount - written,
+                        static_cast<ma_uint32>(engine->tx_loop_frames_ - engine->tx_loop_idx_));
                     std::memcpy(out + (written * engine->channels_tx_),
                                 engine->tx_loop_ptr_ + (engine->tx_loop_idx_ * engine->channels_tx_),
                                 chunk * engine->channels_tx_ * sizeof(int16_t));
                     written += chunk;
                     engine->tx_loop_idx_ = (engine->tx_loop_idx_ + chunk) % engine->tx_loop_frames_;
+                }
+                if (written < frameCount) {
+                    std::memset(out + (written * engine->channels_tx_), 0,
+                                (frameCount - written) * engine->channels_tx_ * sizeof(int16_t));
                 }
             }
         }
@@ -323,23 +367,34 @@ private:
         // 2. Capture Handling
         if (pInput) {
             const int16_t* in = static_cast<const int16_t*>(pInput);
-            if (!engine->streaming_mode_) {
+            if (engine->stream_state_ == StreamState::Fixed) {
                 ma_uint32 frames_to_read = std::min(frameCount, static_cast<ma_uint32>(engine->rx_frames_remaining_));
                 if (frames_to_read > 0 && engine->rx_ptr_) {
                     std::memcpy(engine->rx_ptr_, in, frames_to_read * engine->channels_rx_ * sizeof(int16_t));
                     engine->rx_ptr_ += frames_to_read * engine->channels_rx_;
                     engine->rx_frames_remaining_ -= frames_to_read;
                 }
+                if (engine->rx_frames_remaining_ == 0) {
+                    engine->stream_state_ = StreamState::Idle;
+                    engine->tx_ptr_ = nullptr;
+                    engine->tx_frames_remaining_ = 0;
+                    engine->rx_ptr_ = nullptr;
+                    engine->active_done_.store(true, std::memory_order_release);
+                }
             } else {
                 if (engine->on_rx_chunk_) {
-                    bool cont = engine->on_rx_chunk_(std::span<const int16_t>(in, frameCount * engine->channels_rx_));
+                    bool cont = engine->on_rx_chunk_(
+                        std::span<const int16_t>(in, frameCount * engine->channels_rx_));
                     if (!cont) {
-                        engine->streaming_keep_running_ = false;
+                        engine->stream_state_ = StreamState::Idle;
+                        engine->active_done_.store(true, std::memory_order_release);
                     }
                 }
             }
         }
     }
+
+    enum class StreamState { Idle, Fixed, Streaming };
 
     uint32_t sample_rate_ = 48000;
     uint32_t channels_tx_ = 2;
@@ -356,16 +411,18 @@ private:
     bool context_initialized_ = false;
     bool device_started_ = false;
 
+    std::mutex cb_mutex_;
+    StreamState stream_state_ = StreamState::Idle;
+    std::atomic<bool> active_done_{false};
+    std::atomic<bool> stop_requested_{false};
+
     // Fixed run state
     const int16_t* tx_ptr_ = nullptr;
-    std::atomic<size_t> tx_frames_remaining_{0};
+    size_t tx_frames_remaining_ = 0;
     int16_t* rx_ptr_ = nullptr;
-    std::atomic<size_t> rx_frames_remaining_{0};
+    size_t rx_frames_remaining_ = 0;
 
     // Streaming state
-    bool streaming_mode_ = false;
-    std::atomic<bool> streaming_keep_running_{false};
-    std::atomic<bool> stop_requested_{false};
     const int16_t* tx_loop_ptr_ = nullptr;
     size_t tx_loop_frames_ = 0;
     size_t tx_loop_idx_ = 0;

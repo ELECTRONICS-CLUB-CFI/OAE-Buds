@@ -21,4 +21,4 @@ HOST="${OAE_GUI_HOST:-0.0.0.0}"
 PORT="${OAE_GUI_PORT:-8000}"
 
 echo "=== Starting OAE Buds Wireless Web GUI on http://${HOST}:${PORT} ==="
-exec "$PYTHON_BIN" -m uvicorn gui.app.main:app --host "$HOST" --port "$PORT"
+exec "$PYTHON_BIN" -m uvicorn gui.app.main:app --host "$HOST" --port "$PORT" --timeout-graceful-shutdown 2

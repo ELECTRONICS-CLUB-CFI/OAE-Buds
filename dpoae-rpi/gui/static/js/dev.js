@@ -835,6 +835,10 @@ function renderSpectrumAndWaveform() {
         isBenchRun && pair.analysis_mode !== "dual_tone" && typeof pair.thd_percent === "number"
           ? `<span class="badge badge-neutral">THD: ${Number(pair.thd_percent).toFixed(2)}%</span>`
           : "";
+      const imd3Badge =
+        pair.analysis_mode === "dual_tone" && typeof pair.imd3_dbc === "number"
+          ? `<span class="badge badge-neutral">IMD3: ${Number(pair.imd3_dbc).toFixed(1)} dBc (OAE SNR ${Number(pair.oae_snr_db ?? pair.snr_db ?? 0).toFixed(1)} dB)</span>`
+          : "";
       const latencyBadge =
         typeof pair.latency_ms === "number" && Number.isFinite(pair.latency_ms) && pair.latency_ms >= 0
           ? `<span class="badge badge-neutral">Latency: ${Number(pair.latency_ms).toFixed(1)} ms</span>`
@@ -852,6 +856,7 @@ function renderSpectrumAndWaveform() {
         ${clipBadge}
         <span class="badge badge-neutral">${sigLabel}: ${normSignalDb.toFixed(1)} dB | SNR: ${Number(pair.snr_db).toFixed(1)} dB</span>
         ${thdBadge}
+        ${imd3Badge}
         ${latencyBadge}
         ${dspSegBadge}
         ${rejectBadge}
@@ -1034,9 +1039,9 @@ function renderOverridesForm() {
   const cfg = store.config || {};
   const map = {
     "ov-snr": ov.snr_threshold_db ?? cfg.snr_threshold_db ?? 7.0,
-    "ov-tone-sec": ov.constant_tone_seconds ?? cfg.constant_tone_seconds ?? 5,
+    "ov-tone-sec": ov.constant_tone_seconds ?? cfg.constant_tone_seconds ?? 6,
     "ov-min-freqs": ov.pass_rule_min_frequencies ?? cfg.pass_rule_min_frequencies ?? 3,
-    "ov-amp": ov.amp_threshold ?? cfg.amp_threshold ?? 500,
+    "ov-amp": ov.amp_threshold ?? cfg.amp_threshold ?? 11700,
     "ov-art": ov.art_threshold_db ?? cfg.art_threshold_db ?? 4.0,
   };
   for (const [id, val] of Object.entries(map)) {

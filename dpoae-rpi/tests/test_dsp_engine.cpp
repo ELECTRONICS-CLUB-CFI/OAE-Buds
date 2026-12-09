@@ -169,6 +169,205 @@ TEST(DspEngineTest, AllRejectedStillExportsSpectrumAndFails) {
     EXPECT_FALSE(spec_power.empty());
 }
 
+TEST(DspEngineTest, StartupTransientDiscardedEvenWhenInitTrimZero) {
+    oae::OaeConfig cfg;
+    cfg.audio.sample_rate = 48000;
+    cfg.audio.init_signal_trim_factor = 0.0; // Should still unconditionally discard >= 300 ms
+    cfg.artifact.enabled = true;
+    cfg.artifact.amp_threshold = 11700;
+
+    oae::FrequencyPair pair{2016, 1640, 1264, 2392, true};
+
+    // 5s capture: first 250 ms has massive AGC/clipping startup burst; rest is clean
+    std::vector<int16_t> recording(5 * 48000, 0);
+    for (uint32_t i = 0; i < 12000; ++i) {
+        recording[i] = (i % 2 == 0) ? 32767 : -32767;
+    }
+    for (uint32_t i = 12000; i < recording.size(); ++i) {
+        double t = static_cast<double>(i) / 48000.0;
+        recording[i] = static_cast<int16_t>(1500.0 * std::sin(2.0 * M_PI * 1640.0 * t)
+                                            + 200.0 * std::sin(2.0 * M_PI * 1264.0 * t));
+    }
+
+    auto res = oae::dsp::process_frequency_pair(recording, pair, cfg);
+    EXPECT_EQ(res.segments_rejected, 0u);
+    EXPECT_EQ(res.segments_used, 4u);
+    EXPECT_TRUE(res.pass);
+}
+
+TEST(DspEngineTest, SnrDropDoesNotRejectBlocksAndFixedBlockCountHolds) {
+    oae::OaeConfig cfg;
+    cfg.audio.sample_rate = 48000;
+    cfg.audio.init_signal_trim_factor = 0.3;
+    cfg.test.target_clean_blocks = 4;
+    cfg.artifact.enabled = true;
+
+    oae::FrequencyPair pair{2016, 1640, 1264, 2392, true};
+
+    // 6s capture (5 candidate 1s blocks after 0.3s trim) of steady low-level broadband noise:
+    // random per-block fluctuations at oae_bin must NOT drop blocks via SNR-drop gating.
+    uint32_t fs = 48000;
+    std::vector<int16_t> recording(6 * fs, 0);
+    std::mt19937 rng(42);
+    std::uniform_int_distribution<int> dist(-300, 300);
+    for (size_t i = 0; i < recording.size(); ++i) {
+        double t = static_cast<double>(i) / fs;
+        recording[i] = static_cast<int16_t>(1000.0 * std::sin(2.0 * M_PI * 1640.0 * t) + dist(rng));
+    }
+
+    // Also make candidate block 1 (index 1: [14400+48000 .. 14400+96000)) have high-frequency burst
+    // so it IS rejected by art_threshold_db, and verify block 4 fills in to keep exactly 4 clean blocks.
+    size_t trim = 14400;
+    for (size_t i = trim + fs; i < trim + 2 * fs; ++i) {
+        recording[i] = static_cast<int16_t>(dist(rng) * 15); // +23.5 dB jump > 4 dB
+    }
+
+    auto res = oae::dsp::process_frequency_pair(recording, pair, cfg);
+    EXPECT_EQ(res.segments_rejected, 1u);
+    EXPECT_EQ(res.segments_used, 4u);
+}
+
+TEST(DspEngineTest, LowFreqTremorAcceptedAndXrunPhaseJumpRejected) {
+    oae::OaeConfig cfg;
+    cfg.audio.sample_rate = 48000;
+    cfg.audio.init_signal_trim_factor = 0.3;
+    cfg.test.target_clean_blocks = 4;
+    cfg.artifact.enabled = true;
+    cfg.artifact.art_threshold_db = 4.0;
+
+    oae::FrequencyPair pair{2016, 1640, 1264, 2392, true};
+    uint32_t fs = 48000;
+    size_t trim = 14400;
+
+    // 7s capture -> 6 candidate 1s blocks after 0.3s trim, with steady low-level ear-canal noise floor
+    std::vector<int16_t> recording(7 * fs, 0);
+    std::mt19937 rng(99);
+    std::uniform_int_distribution<int> noise_dist(-80, 80);
+    for (size_t i = 0; i < recording.size(); ++i) {
+        double t = static_cast<double>(i) / fs;
+        recording[i] = static_cast<int16_t>(2000.0 * std::sin(2.0 * M_PI * 1640.0 * t)
+                                            + 200.0 * std::sin(2.0 * M_PI * 1264.0 * t)
+                                            + noise_dist(rng));
+    }
+
+    // Block 1: inject 80 Hz hand tremor (< 600 Hz) -> should NOT be dropped by >600 Hz artifact filter
+    for (size_t i = trim + fs; i < trim + 2 * fs; ++i) {
+        double t = static_cast<double>(i) / fs;
+        double tremor = 3000.0 * std::sin(2.0 * M_PI * 80.0 * t);
+        recording[i] = static_cast<int16_t>(recording[i] + tremor);
+    }
+
+    // Block 2: simulate ALSA XRUN sample slip (shift f1 + oae phase by 10 samples -> huge phase jump)
+    for (size_t i = trim + 2 * fs; i < trim + 3 * fs; ++i) {
+        double t = static_cast<double>(i + 10) / fs;
+        recording[i] = static_cast<int16_t>(2000.0 * std::sin(2.0 * M_PI * 1640.0 * t)
+                                            + 200.0 * std::sin(2.0 * M_PI * 1264.0 * t)
+                                            + noise_dist(rng));
+    }
+
+    auto res = oae::dsp::process_frequency_pair(recording, pair, cfg);
+    // Block 1 (tremor) accepted; Block 2 (XRUN phase jump) rejected; Blocks 0, 1, 3, 4 yield 4 clean blocks.
+    EXPECT_EQ(res.segments_rejected, 1u);
+    EXPECT_EQ(res.segments_used, 4u);
+    EXPECT_TRUE(res.pass);
+}
+
+TEST(DspEngineTest, UnroundedSnrAndSplFloorEnforced) {
+    oae::OaeConfig cfg;
+    cfg.audio.sample_rate = 48000;
+    cfg.audio.init_signal_trim_factor = 1.0;
+    cfg.test.snr_threshold_db = 7.0;
+    cfg.test.spl_threshold_db = -10.0;
+    cfg.artifact.enabled = false;
+
+    oae::FrequencyPair pair{2016, 1640, 1264, 2392, true};
+    uint32_t fs = 48000;
+    std::vector<int16_t> recording(5 * fs, 0);
+
+    // Build known sideband noise (bins 1250..1280 excluding 4-bin Hann guard [1261..1267]) repeated per block
+    // plus an OAE tone at 1264 Hz tuned to 6.5 dB SNR (below 7.0 dB):
+    // old std::ceil(6.5) = 7.0 used to pass falsely; unrounded 6.5 < 7.0 must fail.
+    std::vector<double> one_block_noise(fs, 0.0);
+    for (uint32_t k = 1250; k <= 1280; ++k) {
+        if (std::abs(static_cast<int>(k) - 1264) < 4) continue;
+        double ph = static_cast<double>(k) * 0.7;
+        for (size_t i = 0; i < fs; ++i) {
+            double t = static_cast<double>(i) / fs;
+            one_block_noise[i] += 200.0 * std::sin(2.0 * M_PI * static_cast<double>(k) * t + ph);
+        }
+    }
+    for (size_t i = fs; i < recording.size(); ++i) {
+        recording[i] = static_cast<int16_t>(std::round(one_block_noise[i % fs]));
+    }
+    auto probe = oae::dsp::process_frequency_pair(recording, pair, cfg);
+    double target_sig_db = probe.noise_db + 6.5;
+    double target_mag = std::sqrt(std::pow(10.0, target_sig_db / 10.0));
+    double target_amp = 2.0 * target_mag / static_cast<double>(fs);
+
+    for (size_t i = fs; i < recording.size(); ++i) {
+        double t = static_cast<double>(i % fs) / fs;
+        double s = one_block_noise[i % fs] + target_amp * std::sin(2.0 * M_PI * 1264.0 * t);
+        recording[i] = static_cast<int16_t>(std::round(s));
+    }
+
+    auto res_65 = oae::dsp::process_frequency_pair(recording, pair, cfg);
+    EXPECT_LT(res_65.snr_db, 7.0);
+    EXPECT_GT(res_65.snr_db, 6.0);
+    EXPECT_FALSE(res_65.pass);
+
+    // Now test -10 dB SPL floor when mic_spl_offset_db is calibrated:
+    // Inject strong +20 dB SNR OAE with amplitude 100 PCM (~ -50.3 dBFS).
+    // With mic_spl_offset_db = 35.0 -> oae_spl_db ~ -15.3 dB SPL (< -10.0) => MUST FAIL
+    // With mic_spl_offset_db = 45.0 -> oae_spl_db ~ -5.3 dB SPL (>= -10.0) => MUST PASS
+    std::vector<int16_t> quiet_oae(5 * fs, 0);
+    for (size_t i = fs; i < quiet_oae.size(); ++i) {
+        double t = static_cast<double>(i - fs) / fs;
+        quiet_oae[i] = static_cast<int16_t>(100.0 * std::sin(2.0 * M_PI * 1264.0 * t));
+    }
+
+    cfg.active_profile_name = "cal_test";
+    oae::DeviceProfile& prof = cfg.profiles["cal_test"];
+    prof.name = "cal_test";
+    prof.mic_spl_offset_db = 35.0;
+    auto res_low_spl = oae::dsp::process_frequency_pair(quiet_oae, pair, cfg);
+    EXPECT_TRUE(res_low_spl.has_spl_calibration);
+    EXPECT_GT(res_low_spl.snr_db, 7.0);
+    EXPECT_LT(res_low_spl.oae_spl_db, -10.0);
+    EXPECT_FALSE(res_low_spl.pass);
+
+    prof.mic_spl_offset_db = 45.0;
+    auto res_good_spl = oae::dsp::process_frequency_pair(quiet_oae, pair, cfg);
+    EXPECT_TRUE(res_good_spl.has_spl_calibration);
+    EXPECT_GE(res_good_spl.oae_spl_db, -10.0);
+    EXPECT_TRUE(res_good_spl.pass);
+}
+
+TEST(DspEngineTest, HannWindowSuppressesSidelobesAndSumsThreeBinLobe) {
+    uint32_t fs = 48000;
+    // Inject fractional-frequency sine (1000.4 Hz, off-bin worst-case rectangular leakage)
+    std::vector<double> signal(fs);
+    for (size_t i = 0; i < fs; ++i) {
+        double t = static_cast<double>(i) / static_cast<double>(fs);
+        signal[i] = 4000.0 * std::sin(2.0 * M_PI * 1000.4 * t + 0.37);
+    }
+
+    auto rect_pwr = oae::dsp::compute_power_spectrum(signal);
+    auto hann_pwr = oae::dsp::compute_hann_power_spectrum(signal);
+    ASSERT_EQ(rect_pwr.size(), hann_pwr.size());
+
+    auto rect_snr = oae::dsp::calc_snr(rect_pwr, fs, 1000);
+    auto hann_snr = oae::dsp::calc_snr(hann_pwr, fs, 1000);
+
+    // Hann suppresses adjacent sideband leakage > 20 dB more than rectangular FFT
+    EXPECT_LT(hann_snr.noise_db, rect_snr.noise_db - 20.0);
+    EXPECT_GT(hann_snr.snr_db, 50.0);
+
+    // Check sideband bin at +6 bins (1006 Hz) is > 45 dB below 3-bin main-lobe peak
+    double lobe_pwr = hann_pwr[999] + hann_pwr[1000] + hann_pwr[1001];
+    double sidelobe_db = 10.0 * std::log10(std::max(hann_pwr[1006], 1e-12) / std::max(lobe_pwr, 1e-12));
+    EXPECT_LT(sidelobe_db, -45.0);
+}
+
 #ifndef GTEST_INCLUDE_GTEST_GTEST_H_
 int main() {
     return RUN_ALL_TESTS();

@@ -13,6 +13,7 @@ struct CalibResult {
     bool success = false;
     int32_t chirp_onset_sample = -1;
     double chirp_latency_ms = 0.0;
+    double chirp_peak_to_rms = 0.0;
     std::unordered_map<uint32_t, double> calibrated_vol3;
     std::vector<double> measured_amplitudes_db;
 };
@@ -59,7 +60,8 @@ public:
         uint32_t freq,
         const std::vector<double>& segment,
         size_t tone_index,
-        const CalibrationPolynomials& calib);
+        const CalibrationPolynomials& calib,
+        uint32_t sample_rate = 48000);
 };
 
 } // namespace calib

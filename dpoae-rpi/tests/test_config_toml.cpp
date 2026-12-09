@@ -19,17 +19,18 @@ TEST(ConfigTest, LoadValidDefaultToml) {
     EXPECT_EQ(cfg.audio.sample_rate, 48000u);
     EXPECT_EQ(cfg.audio.bit_depth, 16u);
     EXPECT_EQ(cfg.audio.process_window_length(), 48000u);
-    EXPECT_EQ(cfg.audio.init_trim_length(), 48000u);
+    EXPECT_EQ(cfg.audio.init_trim_length(), 14400u);
 
     EXPECT_NEAR(cfg.test.snr_threshold_db, 7.0, 1e-5);
-    EXPECT_NEAR(cfg.test.spl_threshold_db, -50.0, 1e-5);
-    EXPECT_EQ(cfg.test.constant_tone_seconds, 5u);
+    EXPECT_NEAR(cfg.test.spl_threshold_db, -10.0, 1e-5);
+    EXPECT_EQ(cfg.test.constant_tone_seconds, 6u);
+    EXPECT_EQ(cfg.test.target_clean_blocks, 4u);
     EXPECT_EQ(cfg.test.pass_rule_min_frequencies, 3u);
 
     EXPECT_TRUE(cfg.artifact.enabled);
     EXPECT_NEAR(cfg.artifact.art_threshold_db, 4.0, 1e-5);
     EXPECT_NEAR(cfg.artifact.imd_threshold, 200.0, 1e-5);
-    EXPECT_EQ(cfg.artifact.amp_threshold, 500);
+    EXPECT_EQ(cfg.artifact.amp_threshold, 11700);
 
     // Active frequency pairs
     auto active_pairs = cfg.get_active_pairs();

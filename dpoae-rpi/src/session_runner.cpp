@@ -396,6 +396,11 @@ SessionSummary SessionRunner::run_session(const std::string& patient_id,
         dsp::WaveformEnvelope waveform;
         double f1_db = 0.0;
         double f2_db = 0.0;
+        double f1_snr_db = 0.0;
+        double f2_snr_db = 0.0;
+        double oae_bin_db = 0.0;
+        double oae_snr_db = 0.0;
+        double imd3_dbc = 0.0;
         double imd_db = 0.0;
         std::string wav_file;
     };
@@ -403,7 +408,10 @@ SessionSummary SessionRunner::run_session(const std::string& patient_id,
 
     auto bin_power_db = [](const std::vector<double>& pwr, uint32_t bin) -> double {
         if (bin < pwr.size()) {
-            return 10.0 * std::log10(std::max(pwr[bin], 1e-12));
+            double lobe = pwr[bin];
+            if (bin > 0) lobe += pwr[bin - 1];
+            if (bin + 1 < pwr.size()) lobe += pwr[bin + 1];
+            return 10.0 * std::log10(std::max(lobe, 1e-12));
         }
         return 0.0;
     };
@@ -473,8 +481,16 @@ SessionSummary SessionRunner::run_session(const std::string& patient_id,
             dev_item.health = dsp::compute_audio_health(rx_mono);
             dev_item.spectrum = dsp::decimate_spectrum_db(spec_power, fs, 500.0, 6000.0, 512);
             dev_item.waveform = dsp::compute_waveform_envelope(rx_mono, 500);
-            dev_item.f1_db = bin_power_db(spec_power, pair.f1);
-            dev_item.f2_db = bin_power_db(spec_power, pair.f2);
+            auto f1_res = dsp::calc_snr(spec_power, fs, pair.f1);
+            auto f2_res = dsp::calc_snr(spec_power, fs, pair.f2);
+            auto oae_res = dsp::calc_snr(spec_power, fs, pair.oae_bin);
+            dev_item.f1_db = f1_res.signal_db;
+            dev_item.f1_snr_db = f1_res.snr_db;
+            dev_item.f2_db = f2_res.signal_db;
+            dev_item.f2_snr_db = f2_res.snr_db;
+            dev_item.oae_bin_db = oae_res.signal_db;
+            dev_item.oae_snr_db = oae_res.snr_db;
+            dev_item.imd3_dbc = oae_res.signal_db - f1_res.signal_db;
             dev_item.imd_db = bin_power_db(spec_power, pair.imd_bin);
             dev_item.wav_file = saved_wav_path;
 
@@ -551,6 +567,11 @@ SessionSummary SessionRunner::run_session(const std::string& patient_id,
                 dev_out << "      \"snr_db\": " << std::fixed << std::setprecision(1) << dp.result.snr_db << ",\n";
                 dev_out << "      \"f1_db\": " << std::fixed << std::setprecision(1) << dp.f1_db << ",\n";
                 dev_out << "      \"f2_db\": " << std::fixed << std::setprecision(1) << dp.f2_db << ",\n";
+                dev_out << "      \"f1_snr_db\": " << std::fixed << std::setprecision(1) << dp.f1_snr_db << ",\n";
+                dev_out << "      \"f2_snr_db\": " << std::fixed << std::setprecision(1) << dp.f2_snr_db << ",\n";
+                dev_out << "      \"oae_bin_db\": " << std::fixed << std::setprecision(1) << dp.oae_bin_db << ",\n";
+                dev_out << "      \"oae_snr_db\": " << std::fixed << std::setprecision(1) << dp.oae_snr_db << ",\n";
+                dev_out << "      \"imd3_dbc\": " << std::fixed << std::setprecision(1) << dp.imd3_dbc << ",\n";
                 dev_out << "      \"imd_db\": " << std::fixed << std::setprecision(1) << dp.imd_db << ",\n";
                 dev_out << "      \"segments_used\": " << dp.result.segments_used << ",\n";
                 dev_out << "      \"segments_rejected\": " << dp.result.segments_rejected << ",\n";
@@ -647,24 +668,78 @@ std::string ToneTestResult::to_json_line() const {
     return ss.str();
 }
 
+static size_t find_steady_state_offset(std::span<const int16_t> samples, uint32_t fs) {
+    if (samples.size() <= fs || fs == 0) {
+        return 0;
+    }
+
+    size_t max_offset = samples.size() - fs;
+    size_t min_skip = std::min(max_offset, static_cast<size_t>(std::round(0.25 * static_cast<double>(fs))));
+
+    // Detect tone onset across 10 ms chunks and advance by 50 ms settling margin without ever slicing < fs samples.
+    size_t chunk_len = std::max<size_t>(1, fs / 100);
+    double max_rms = 0.0;
+    for (size_t pos = 0; pos + chunk_len <= samples.size(); pos += chunk_len) {
+        double sum_sq = 0.0;
+        for (size_t j = 0; j < chunk_len; ++j) {
+            double v = static_cast<double>(samples[pos + j]);
+            sum_sq += v * v;
+        }
+        double rms = std::sqrt(sum_sq / static_cast<double>(chunk_len));
+        if (rms > max_rms) max_rms = rms;
+    }
+
+    size_t onset_skip = 0;
+    if (max_rms > 10.0) {
+        double thresh = 0.1 * max_rms;
+        for (size_t pos = 0; pos + chunk_len <= samples.size(); pos += chunk_len) {
+            double sum_sq = 0.0;
+            for (size_t j = 0; j < chunk_len; ++j) {
+                double v = static_cast<double>(samples[pos + j]);
+                sum_sq += v * v;
+            }
+            double rms = std::sqrt(sum_sq / static_cast<double>(chunk_len));
+            if (rms >= thresh) {
+                onset_skip = pos + static_cast<size_t>(std::round(0.05 * static_cast<double>(fs)));
+                break;
+            }
+        }
+    }
+
+    return std::min(max_offset, std::max(min_skip, onset_skip));
+}
+
 static std::vector<double> compute_bench_power_spectrum(std::span<const int16_t> samples, uint32_t fs) {
     if (samples.empty() || fs == 0) {
         return {};
     }
-    size_t offset = (samples.size() > fs / 2) ? (fs / 10) : 0;
-    size_t avail = (samples.size() > offset) ? (samples.size() - offset) : samples.size();
-    size_t num_blocks = std::max<size_t>(1, avail / fs);
+
     size_t half_n = static_cast<size_t>(fs) / 2 + 1;
+
+    if (samples.size() < fs) {
+        // Short (<1s) external WAV fallback: Hann-window the captured samples before zero-padding to 1 Hz bin resolution.
+        std::vector<double> fft_in(fs, 0.0);
+        constexpr double kHannRmsNorm = 1.632993161855452; // std::sqrt(8.0 / 3.0)
+        for (size_t i = 0; i < samples.size(); ++i) {
+            double w = (samples.size() > 1)
+                ? 0.5 * (1.0 - std::cos((2.0 * M_PI * static_cast<double>(i)) / static_cast<double>(samples.size())))
+                : 1.0;
+            fft_in[i] = static_cast<double>(samples[i]) * w * kHannRmsNorm;
+        }
+        return dsp::compute_power_spectrum(fft_in);
+    }
+
+    size_t offset = find_steady_state_offset(samples, fs);
+    size_t num_blocks = std::max<size_t>(1, (samples.size() - offset) / fs);
     std::vector<double> avg_power(half_n, 0.0);
 
     for (size_t blk = 0; blk < num_blocks; ++blk) {
-        std::vector<double> fft_in(fs, 0.0);
+        std::vector<double> slice(fs);
         size_t start = offset + blk * fs;
-        size_t copy_len = std::min<size_t>(fs, samples.size() - start);
-        for (size_t i = 0; i < copy_len; ++i) {
-            fft_in[i] = static_cast<double>(samples[start + i]);
+        for (size_t i = 0; i < fs; ++i) {
+            slice[i] = static_cast<double>(samples[start + i]);
         }
-        auto block_pwr = dsp::compute_power_spectrum(fft_in);
+        auto block_pwr = dsp::compute_hann_power_spectrum(slice);
         for (size_t b = 0; b < half_n && b < block_pwr.size(); ++b) {
             avg_power[b] += block_pwr[b] / static_cast<double>(num_blocks);
         }
@@ -683,9 +758,17 @@ std::string SessionRunner::analyze_pcm_to_dev_json(std::span<const int16_t> samp
     auto waveform = dsp::compute_waveform_envelope(samples, 500);
     auto spec_power = compute_bench_power_spectrum(samples, fs);
 
-    auto bin_power_db = [](const std::vector<double>& pwr, uint32_t bin) -> double {
+    auto lobe_power = [](const std::vector<double>& pwr, uint32_t bin) -> double {
+        if (bin >= pwr.size()) return 0.0;
+        double sum = pwr[bin];
+        if (bin > 0) sum += pwr[bin - 1];
+        if (bin + 1 < pwr.size()) sum += pwr[bin + 1];
+        return sum;
+    };
+
+    auto bin_power_db = [&](const std::vector<double>& pwr, uint32_t bin) -> double {
         if (bin < pwr.size()) {
-            return 10.0 * std::log10(std::max(pwr[bin], 1e-12));
+            return 10.0 * std::log10(std::max(lobe_power(pwr, bin), 1e-12));
         }
         return -120.0;
     };
@@ -770,6 +853,11 @@ std::string SessionRunner::analyze_pcm_to_dev_json(std::span<const int16_t> samp
     double snr_db = 0.0;
     double f1_db = -120.0;
     double f2_db = -120.0;
+    double f1_snr_db = 0.0;
+    double f2_snr_db = 0.0;
+    double oae_bin_db = -120.0;
+    double oae_snr_db = 0.0;
+    double imd3_dbc = 0.0;
     double imd_db = -120.0;
     double h2_db = -120.0;
     double h3_db = -120.0;
@@ -828,24 +916,54 @@ std::string SessionRunner::analyze_pcm_to_dev_json(std::span<const int16_t> samp
         segments_used = eval_res.segments_used;
         segments_rejected = eval_res.segments_rejected;
         eval_pass = eval_res.pass;
-    } else if (is_dual_tone) {
-        auto snr_res = dsp::calc_snr(spec_power, fs, oae_bin > 0 ? oae_bin : f1);
-        signal_db = snr_res.signal_db;
-        noise_db = snr_res.noise_db;
-        snr_db = snr_res.snr_db;
     } else {
-        auto snr_res = dsp::calc_snr(spec_power, fs, f1);
+        if (samples.size() >= fs) {
+            size_t offset = find_steady_state_offset(samples, fs);
+            dsp::CoherentAverageOptions coh_opts;
+            coh_opts.sample_rate = fs;
+            coh_opts.seglen = fs;
+            coh_opts.lock_freq_hz = f1;
+            coh_opts.target_clean_blocks = 0; // Coherently average all steady-state 1.0 s blocks
+            coh_opts.enable_artifact_filter = false;
+            coh_opts.enable_phase_lock = true;
+
+            auto coh = dsp::coherent_average_blocks(samples.subspan(offset), coh_opts);
+            if (!coh.spec_power.empty()) {
+                spec_power = std::move(coh.spec_power);
+                segments_used = coh.segments_used;
+                segments_rejected = coh.segments_rejected;
+            }
+        }
+
+        auto snr_res = dsp::calc_snr(
+            spec_power, fs, (is_dual_tone && oae_bin > 0) ? oae_bin : f1);
         signal_db = snr_res.signal_db;
         noise_db = snr_res.noise_db;
         snr_db = snr_res.snr_db;
     }
 
     if (is_dual_tone) {
-        f1_db = bin_power_db(spec_power, f1);
-        f2_db = bin_power_db(spec_power, f2);
+        auto calc_f1 = dsp::calc_snr(spec_power, fs, f1);
+        auto calc_f2 = dsp::calc_snr(spec_power, fs, f2);
+        f1_db = calc_f1.signal_db;
+        f1_snr_db = calc_f1.snr_db;
+        f2_db = calc_f2.signal_db;
+        f2_snr_db = calc_f2.snr_db;
+        if (oae_bin > 0) {
+            auto calc_oae = dsp::calc_snr(spec_power, fs, oae_bin);
+            oae_bin_db = calc_oae.signal_db;
+            oae_snr_db = calc_oae.snr_db;
+            imd3_dbc = oae_bin_db - f1_db;
+            if (!opts.apply_dsp_filters) {
+                noise_db = calc_oae.noise_db;
+                snr_db = oae_snr_db;
+            }
+        }
         imd_db = (imd_bin > 0) ? bin_power_db(spec_power, imd_bin) : -120.0;
     } else {
-        f1_db = signal_db;
+        auto calc_f1 = dsp::calc_snr(spec_power, fs, f1);
+        f1_db = calc_f1.signal_db;
+        f1_snr_db = calc_f1.snr_db;
         if (2u * f1 <= nyquist_bin) {
             h2_bin = 2u * f1;
             h2_db = bin_power_db(spec_power, h2_bin);
@@ -855,13 +973,13 @@ std::string SessionRunner::analyze_pcm_to_dev_json(std::span<const int16_t> samp
             h3_db = bin_power_db(spec_power, h3_bin);
         }
 
-        double fund_pwr = (f1 < spec_power.size()) ? spec_power[f1] : 0.0;
+        double fund_pwr = lobe_power(spec_power, f1);
         if (fund_pwr > 1e-6) {
             double harm_sum = 0.0;
             for (uint32_t k = 2; k <= 5; ++k) {
                 uint32_t hk = k * f1;
                 if (hk <= nyquist_bin && hk < spec_power.size()) {
-                    harm_sum += spec_power[hk];
+                    harm_sum += lobe_power(spec_power, hk);
                 }
             }
             thd_percent = std::min(999.9, 100.0 * std::sqrt(harm_sum / fund_pwr));
@@ -914,6 +1032,11 @@ std::string SessionRunner::analyze_pcm_to_dev_json(std::span<const int16_t> samp
     ss << "      \"snr_db\": " << std::fixed << std::setprecision(1) << snr_db << ",\n";
     ss << "      \"f1_db\": " << std::fixed << std::setprecision(1) << f1_db << ",\n";
     ss << "      \"f2_db\": " << std::fixed << std::setprecision(1) << f2_db << ",\n";
+    ss << "      \"f1_snr_db\": " << std::fixed << std::setprecision(1) << f1_snr_db << ",\n";
+    ss << "      \"f2_snr_db\": " << std::fixed << std::setprecision(1) << f2_snr_db << ",\n";
+    ss << "      \"oae_bin_db\": " << std::fixed << std::setprecision(1) << oae_bin_db << ",\n";
+    ss << "      \"oae_snr_db\": " << std::fixed << std::setprecision(1) << oae_snr_db << ",\n";
+    ss << "      \"imd3_dbc\": " << std::fixed << std::setprecision(1) << imd3_dbc << ",\n";
     ss << "      \"imd_db\": " << std::fixed << std::setprecision(1) << imd_db << ",\n";
     ss << "      \"h2_db\": " << std::fixed << std::setprecision(1) << h2_db << ",\n";
     ss << "      \"h3_db\": " << std::fixed << std::setprecision(1) << h3_db << ",\n";
@@ -981,7 +1104,8 @@ ToneTestResult SessionRunner::run_tone_test(const ToneTestConfig& opts,
     res.channel = (opts.channel == "right" || opts.channel == "both") ? opts.channel : "left";
     res.target_hz = std::clamp(opts.freq_hz, 50.0, 20000.0);
     res.f2_hz = (opts.f2_hz > 0.0) ? std::clamp(opts.f2_hz, 50.0, 20000.0) : 0.0;
-    res.duration_s = std::clamp(opts.duration_s, 0.2, 10.0);
+    // Enforce >= 1.3s capture so steady-state FFT slices (skip + 48000 samples) never zero-pad.
+    res.duration_s = std::clamp(opts.duration_s, 1.3, 10.0);
     res.amplitude_requested = opts.amplitude;
     // Enforce hard C++ acoustic safety ceiling
     res.amplitude_applied = std::clamp(opts.amplitude, 0.0, ToneTestConfig::kMaxSafeAmplitude);

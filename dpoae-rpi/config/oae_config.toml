@@ -11,21 +11,22 @@ bit_depth = 16
 recording_window_seconds = 1.5
 play_window_ms = 1500
 process_window_length_factor = 1.0       # 1.0 * sample_rate = 48000 samples (1.0 s)
-init_signal_trim_factor = 1.0            # 1.0 * sample_rate = 48000 samples (1.0 s trimmed)
+init_signal_trim_factor = 0.3            # 0.3 * sample_rate = 14400 samples (300 ms startup trim)
 
 [test]
-snr_threshold_db = 7.0                   # Standard clinical DPOAE pass criterion (>= 7 dB SNR)
-spl_threshold_db = -50.0                 # Minimum emission SPL threshold
+snr_threshold_db = 7.0                   # Standard clinical DPOAE pass criterion (>= 7.0 dB SNR)
+spl_threshold_db = -10.0                 # Minimum emission SPL floor (enforced when mic_spl_offset_db is set)
 max_tries = 1                            # Number of retries per frequency pair
-constant_tone_seconds = 5                # Duration of dual-tone stimulus presentation per pair
+constant_tone_seconds = 6                # 6s capture (5.7s usable = 5 blocks for fixed 4 clean blocks)
+target_clean_blocks = 4                  # Collect fixed 4 clean blocks per pair for consistent averaging gain
 pass_rule_min_frequencies = 3            # Must pass >= 3 of 4 frequencies for overall PASS
 
 [artifact_rejection]
 enabled = true
-art_threshold_db = 4.0                   # If broadband artifact energy jumps >= 4 dB, reject block
-snr_floor_db = -25.0                     # If SNR < -25 dB, reject block
+art_threshold_db = 4.0                   # If >600 Hz broadband power jumps >= 4 dB above clean baseline, reject block
+snr_floor_db = -25.0                     # Legacy setting (OAE-bin SNR gating removed to prevent statistical bias)
 imd_threshold = 200.0                    # If 2f2-f1 IMD spike SNR > 200, subtract IMD from SNR
-amp_threshold = 500                      # Initial block amplitude check threshold (fixed mean abs)
+amp_threshold = 11700                    # Transient/AGC amplitude ceiling (~ -8.9 dBFS, well above steady primaries)
 
 [fit_check]
 enabled = false                          # Probe seal check before test (toggle via CLI --fit-check)
@@ -120,6 +121,7 @@ description = "Raspberry Pi 5 + UGREEN 80864 USB Audio Adapter + Sony/PUI Probe 
 master_volume = 0.5
 vol_default = 0.5
 seal_check_threshold = 200
+# mic_spl_offset_db = 110.0              # Set calibrated dB SPL at 0 dBFS to enforce spl_threshold_db = -10.0 dB SPL
 
 # Dual-tone test playback volume fraction (f2)
 [profiles.ugreen_80864_rpi5.vol1_defaults]

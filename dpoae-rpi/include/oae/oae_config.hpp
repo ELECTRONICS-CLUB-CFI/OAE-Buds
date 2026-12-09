@@ -26,18 +26,19 @@ struct AudioConfig {
 
 struct TestConfig {
     double snr_threshold_db = 7.0;
-    double spl_threshold_db = -50.0;
+    double spl_threshold_db = -10.0;
     uint32_t max_tries = 1;
     uint32_t constant_tone_seconds = 5;
+    uint32_t target_clean_blocks = 4;
     uint32_t pass_rule_min_frequencies = 3;
 };
 
 struct ArtifactConfig {
     bool enabled = true;
     double art_threshold_db = 4.0;
-    double snr_floor_db = -25.0;
+    double snr_floor_db = -25.0; // Deprecated: kept only for config/CLI compatibility; OAE-bin gating removed
     double imd_threshold = 200.0;
-    int32_t amp_threshold = 500;
+    int32_t amp_threshold = 11700;
 };
 
 struct FitCheckConfig {
@@ -91,6 +92,9 @@ struct DeviceProfile {
 
     // Per-tone volume for calibration pulses: freq -> volume [0.0, 1.0]
     std::unordered_map<uint32_t, double> vol3;
+
+    // Optional calibrated mic sensitivity offset: oae_spl_db = oae_dbfs + mic_spl_offset_db
+    std::optional<double> mic_spl_offset_db;
 
     CalibrationPolynomials calibration;
 };

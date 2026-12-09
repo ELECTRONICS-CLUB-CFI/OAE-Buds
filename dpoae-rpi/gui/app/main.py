@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -88,6 +89,14 @@ def create_app(
         mixer_locker=mixer_locker,
     )
 
+    def _uvicorn_should_exit() -> bool:
+        handler = signal.getsignal(signal.SIGINT)
+        server_obj = getattr(handler, "__self__", None)
+        return bool(
+            server_obj is not None
+            and (getattr(server_obj, "should_exit", False) or getattr(server_obj, "force_exit", False))
+        )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
@@ -134,17 +143,22 @@ def create_app(
                 yield f"data: {json.dumps(initial_payload)}\n\n"
 
                 try:
-                    while not session_mgr.is_shutting_down:
+                    idle_ticks = 0
+                    while not session_mgr.is_shutting_down and not _uvicorn_should_exit():
                         if await request.is_disconnected():
                             break
                         try:
-                            event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                            event = await asyncio.wait_for(queue.get(), timeout=0.5)
                             if event is None:
                                 break
+                            idle_ticks = 0
                             yield f"data: {json.dumps(event)}\n\n"
                         except asyncio.TimeoutError:
-                            # SSE comment keeps mobile proxies alive and probes dead sockets
-                            yield ": keep-alive\n\n"
+                            idle_ticks += 1
+                            if idle_ticks >= 30:
+                                idle_ticks = 0
+                                # SSE comment keeps mobile proxies alive and probes dead sockets
+                                yield ": keep-alive\n\n"
                 except asyncio.CancelledError:
                     return
 

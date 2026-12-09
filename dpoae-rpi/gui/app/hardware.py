@@ -236,7 +236,7 @@ def get_config_metadata(config_path: Path) -> dict[str, Any]:
         "snr_threshold_db": float(test_cfg.get("snr_threshold_db", 7.0)),
         "constant_tone_seconds": int(test_cfg.get("constant_tone_seconds", 5)),
         "pass_rule_min_frequencies": int(test_cfg.get("pass_rule_min_frequencies", 3)),
-        "amp_threshold": int(art_cfg.get("amp_threshold", 500)),
+        "amp_threshold": int(art_cfg.get("amp_threshold", 11700)),
         "art_threshold_db": float(art_cfg.get("art_threshold_db", 4.0)),
         "fit_check_default": bool(fit_cfg.get("enabled", False)),
         "vol_calib_default": bool(vol_cfg.get("enabled", True)),

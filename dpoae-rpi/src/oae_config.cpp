@@ -11,7 +11,7 @@ const DeviceProfile& OaeConfig::active_profile() const {
     if (it != profiles.end()) {
         return it->second;
     }
-    static DeviceProfile fallback{"fallback", "Fallback profile", 0.5, 0.5, 200, {}, {}, {}};
+    static DeviceProfile fallback{"fallback", "Fallback profile", 0.5, 0.5, 200, {}, {}, std::nullopt, {}};
     return fallback;
 }
 
@@ -127,6 +127,7 @@ std::optional<OaeConfig> OaeConfig::load_from_file(const std::string& path,
             else if (key == "spl_threshold_db") cfg.test.spl_threshold_db = std::stod(val);
             else if (key == "max_tries") cfg.test.max_tries = std::stoul(val);
             else if (key == "constant_tone_seconds") cfg.test.constant_tone_seconds = std::stoul(val);
+            else if (key == "target_clean_blocks") cfg.test.target_clean_blocks = std::stoul(val);
             else if (key == "pass_rule_min_frequencies") cfg.test.pass_rule_min_frequencies = std::stoul(val);
         } else if (current_section == "artifact_rejection") {
             if (key == "enabled") cfg.artifact.enabled = (val == "true");
@@ -177,6 +178,7 @@ std::optional<OaeConfig> OaeConfig::load_from_file(const std::string& path,
                 } else if (key == "master_volume") prof.master_volume = std::stod(val);
                 else if (key == "vol_default") prof.vol_default = std::stod(val);
                 else if (key == "seal_check_threshold") prof.seal_check_threshold = std::stol(val);
+                else if (key == "mic_spl_offset_db") prof.mic_spl_offset_db = std::stod(val);
             } else if (p_sub == "vol1_defaults") {
                 prof.vol1_defaults[std::stoul(key)] = std::stod(val);
             } else if (p_sub == "vol3") {

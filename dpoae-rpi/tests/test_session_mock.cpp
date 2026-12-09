@@ -158,8 +158,8 @@ TEST(SessionMockTest, ToneTestClampsSafetyAmplitudeAndDetectsPeak) {
     oae::OaeConfig cfg;
     oae::test::MockAudioEngine mock_audio;
 
-    // Enqueue 1s 1200 Hz loopback tone with 480-sample onset latency
-    std::vector<int16_t> rx(48000, 0);
+    // Enqueue 1.3s (62,400 samples) 1200.4 Hz loopback tone with 480-sample onset latency
+    std::vector<int16_t> rx(62400, 0);
     for (size_t s = 480; s < rx.size(); ++s) {
         double t = static_cast<double>(s) / 48000.0;
         rx[s] = static_cast<int16_t>(2000.0 * std::sin(2.0 * M_PI * 1200.0 * t));
@@ -170,12 +170,13 @@ TEST(SessionMockTest, ToneTestClampsSafetyAmplitudeAndDetectsPeak) {
     oae::session::ToneTestConfig opts;
     opts.channel = "left";
     opts.freq_hz = 1200.0;
-    opts.duration_s = 1.0;
+    opts.duration_s = 1.0; // Should clamp up to >= 1.3s so skip + 48000 never zero-pads
     opts.amplitude = 0.99; // Exceeds safety ceiling!
     opts.output_dir = "./test_results";
     opts.verbose = false;
 
     auto res = runner.run_tone_test(opts);
+    EXPECT_GE(res.duration_s, 1.3);
     EXPECT_NEAR(res.amplitude_requested, 0.99, 1e-6);
     EXPECT_NEAR(res.amplitude_applied, oae::session::ToneTestConfig::kMaxSafeAmplitude, 1e-6);
     EXPECT_NEAR(res.measured_peak_hz, 1200.0, 2.0);
@@ -185,7 +186,23 @@ TEST(SessionMockTest, ToneTestClampsSafetyAmplitudeAndDetectsPeak) {
     EXPECT_TRUE(std::filesystem::exists(res.wav_file));
     EXPECT_FALSE(res.dev_telemetry_file.empty());
     EXPECT_TRUE(std::filesystem::exists(res.dev_telemetry_file));
-    EXPECT_GT(res.snr_db, 10.0);
+    EXPECT_GT(res.snr_db, 50.0);
+
+    // Also verify delayed onset (250 ms silence) with fractional frequency (1000.3 Hz)
+    // still slices a clean 48,000-sample steady-state Hann window without zero-padding leakage.
+    std::vector<int16_t> delayed_rx(72000, 0); // 1.5s capture, 250 ms (12,000 samples) latency
+    for (size_t s = 12000; s < delayed_rx.size(); ++s) {
+        double t = static_cast<double>(s) / 48000.0;
+        delayed_rx[s] = static_cast<int16_t>(2500.0 * std::sin(2.0 * M_PI * 1000.3 * t));
+    }
+    mock_audio.enqueue_response(std::move(delayed_rx));
+    opts.freq_hz = 1000.0;
+    opts.duration_s = 1.5;
+    opts.amplitude = 0.2;
+    auto res_delayed = runner.run_tone_test(opts);
+    EXPECT_NEAR(res_delayed.latency_ms, 250.0, 1.0);
+    EXPECT_NEAR(res_delayed.measured_peak_hz, 1000.0, 1.5);
+    EXPECT_GT(res_delayed.snr_db, 50.0);
 
     std::ifstream dev_in(res.dev_telemetry_file);
     std::string dev_json((std::istreambuf_iterator<char>(dev_in)), std::istreambuf_iterator<char>());
@@ -327,6 +344,98 @@ TEST(SessionMockTest, AnalyzeWavSupportsMonoAndStereoPcm) {
     ASSERT_TRUE(oae::session::SessionRunner::analyze_wav_file(long_path, relaxed_amp, high_art_json, &err));
     EXPECT_NE(high_art_json.find("\"segments_used\": 4"), std::string::npos);
     EXPECT_NE(high_art_json.find("\"segments_rejected\": 0"), std::string::npos);
+}
+
+namespace {
+
+double parse_json_number_field(const std::string& json, const std::string& key) {
+    std::string pat = "\"" + key + "\": ";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return -9999.0;
+    return std::stod(json.substr(pos + pat.size()));
+}
+
+} // namespace
+
+TEST(SessionMockTest, DualToneCouplerCoherentAveragingAndImdMetrics) {
+    constexpr uint32_t fs = 48000;
+    auto make_coupler = [&](double duration_s, uint32_t seed, double imd_amp, bool inject_xrun) {
+        size_t n = static_cast<size_t>(std::round(duration_s * fs));
+        std::vector<int16_t> pcm(n, 0);
+        uint32_t rng = seed;
+        // Zero-pad first 100 ms + active steady dual tone (f1=1640 Hz @ 3000, f2=2016 Hz @ 949 = -10 dB)
+        for (size_t i = 4800; i < n; ++i) {
+            double t = static_cast<double>(i) / fs;
+            rng = rng * 1664525u + 1013904223u;
+            double noise = static_cast<double>((static_cast<int32_t>(rng >> 16) % 201) - 100);
+            // If inject_xrun, slip block at [1.25s + 48000 .. 1.25s + 96000) by 12 samples
+            double t_eff = t;
+            if (inject_xrun && i >= 60000 && i < 108000) {
+                t_eff = static_cast<double>(i + 12) / fs;
+            }
+            double val = 3000.0 * std::sin(2.0 * M_PI * 1640.0 * t_eff)
+                       + 949.0 * std::sin(2.0 * M_PI * 2016.0 * t_eff)
+                       + imd_amp * std::sin(2.0 * M_PI * 1264.0 * t_eff)
+                       + noise;
+            pcm[i] = static_cast<int16_t>(std::clamp(std::round(val), -32767.0, 32767.0));
+        }
+        return pcm;
+    };
+
+    oae::session::WavAnalysisOptions opts;
+    opts.target_hz = 1640.0;
+    opts.f2_hz = 2016.0;
+    opts.channel = "both";
+
+    // Unaveraged (1.3s -> 1 steady block) vs Coherently averaged (5.5s -> 5 steady blocks, 1 XRUN rejected = 4 used)
+    auto short_pcm = make_coupler(1.3, 101u, 0.0, false);
+    auto long_pcm_a = make_coupler(5.5, 202u, 0.0, true);
+    auto long_pcm_b = make_coupler(5.5, 303u, 0.0, false);
+    auto long_pcm_c = make_coupler(5.5, 505u, 0.0, false);
+
+    std::string j_short = oae::session::SessionRunner::analyze_pcm_to_dev_json(short_pcm, fs, opts);
+    std::string j_a = oae::session::SessionRunner::analyze_pcm_to_dev_json(long_pcm_a, fs, opts);
+    std::string j_b = oae::session::SessionRunner::analyze_pcm_to_dev_json(long_pcm_b, fs, opts);
+    std::string j_c = oae::session::SessionRunner::analyze_pcm_to_dev_json(long_pcm_c, fs, opts);
+
+    EXPECT_NE(j_short.find("\"segments_used\": 1"), std::string::npos);
+    EXPECT_NE(j_a.find("\"segments_used\": 4"), std::string::npos);
+    EXPECT_NE(j_a.find("\"segments_rejected\": 1"), std::string::npos);
+    EXPECT_NE(j_b.find("\"segments_used\": 5"), std::string::npos);
+    EXPECT_NE(j_c.find("\"segments_used\": 5"), std::string::npos);
+
+    double noise_short = parse_json_number_field(j_short, "noise_db");
+    double noise_a = parse_json_number_field(j_a, "noise_db");
+    double noise_b = parse_json_number_field(j_b, "noise_db");
+    double noise_c = parse_json_number_field(j_c, "noise_db");
+    // 4-block and 5-block coherent averaging lower noise_db by ~6-7 dB relative to 1-block
+    EXPECT_LT(noise_a, noise_short - 5.0);
+    EXPECT_LT(noise_b, noise_short - 6.0);
+    // Scaling 4->5 blocks aligns within 0.5 dB, and repeated 5-block runs stay steady within 1.0 dB
+    EXPECT_NEAR(noise_a + 10.0 * std::log10(4.0 / 5.0), noise_b, 0.5);
+    EXPECT_NEAR(noise_b, noise_c, 1.0);
+
+    double f1_db_a = parse_json_number_field(j_a, "f1_db");
+    double f2_db_a = parse_json_number_field(j_a, "f2_db");
+    double f1_snr_a = parse_json_number_field(j_a, "f1_snr_db");
+    double f2_snr_a = parse_json_number_field(j_a, "f2_snr_db");
+    double oae_bin_a = parse_json_number_field(j_a, "oae_bin_db");
+    double oae_snr_a = parse_json_number_field(j_a, "oae_snr_db");
+    double imd3_a = parse_json_number_field(j_a, "imd3_dbc");
+
+    EXPECT_NEAR(f1_db_a - f2_db_a, 10.0, 0.5);
+    EXPECT_GT(f1_snr_a, 50.0);
+    EXPECT_GT(f2_snr_a, 40.0);
+    EXPECT_NEAR(imd3_a, oae_bin_a - f1_db_a, 0.2);
+    EXPECT_LT(oae_snr_a, 7.0);
+
+    // Inject known -60 dBc hardware IMD at 1264 Hz (amp = 3.0 vs 3000) -> visible after 5s coherent avg
+    auto imd_pcm = make_coupler(5.5, 404u, 3.0, false);
+    std::string j_imd = oae::session::SessionRunner::analyze_pcm_to_dev_json(imd_pcm, fs, opts);
+    double imd3_vis = parse_json_number_field(j_imd, "imd3_dbc");
+    double oae_snr_vis = parse_json_number_field(j_imd, "oae_snr_db");
+    EXPECT_NEAR(imd3_vis, -60.0, 2.0);
+    EXPECT_GT(oae_snr_vis, 7.0);
 }
 
 #ifndef GTEST_INCLUDE_GTEST_GTEST_H_

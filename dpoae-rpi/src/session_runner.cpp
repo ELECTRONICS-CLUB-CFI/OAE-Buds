@@ -774,25 +774,78 @@ std::string SessionRunner::analyze_pcm_to_dev_json(std::span<const int16_t> samp
     double h2_db = -120.0;
     double h3_db = -120.0;
     double thd_percent = 0.0;
+    uint32_t segments_used = 1;
+    uint32_t segments_rejected = 0;
+    bool eval_pass = false;
 
     if (is_dual_tone) {
         oae_bin = (2u * f1 > f2 && (2u * f1 - f2) <= nyquist_bin) ? (2u * f1 - f2) : 0u;
         imd_bin = (2u * f2 > f1 && (2u * f2 - f1) <= nyquist_bin) ? (2u * f2 - f1) : 0u;
+    }
 
+    if (opts.apply_dsp_filters && !samples.empty()) {
+        OaeConfig eval_cfg;
+        eval_cfg.audio.sample_rate = fs;
+        eval_cfg.audio.process_window_length_factor = 1.0;
+        if (samples.size() >= static_cast<size_t>(fs) * 3) {
+            eval_cfg.audio.init_signal_trim_factor = 1.0;
+        } else if (samples.size() > static_cast<size_t>(fs) + static_cast<size_t>(fs) / 5) {
+            eval_cfg.audio.init_signal_trim_factor = 0.1;
+        } else {
+            eval_cfg.audio.init_signal_trim_factor = 0.0;
+        }
+        eval_cfg.artifact.enabled = true;
+        eval_cfg.artifact.amp_threshold = std::max<int32_t>(1, opts.amp_threshold);
+        eval_cfg.artifact.art_threshold_db = std::max(0.5, opts.art_threshold_db);
+        eval_cfg.artifact.snr_floor_db = opts.snr_floor_db;
+        eval_cfg.artifact.imd_threshold = is_dual_tone ? 200.0 : 1e9;
+        eval_cfg.test.snr_threshold_db = opts.snr_threshold_db;
+
+        FrequencyPair eval_pair;
+        eval_pair.f1 = f1;
+        eval_pair.f2 = f2;
+        eval_pair.oae_bin = (is_dual_tone && oae_bin > 0) ? oae_bin : f1;
+        eval_pair.imd_bin = (is_dual_tone && imd_bin > 0) ? imd_bin : 0;
+
+        size_t trim_samples = eval_cfg.audio.init_trim_length();
+        size_t min_len = trim_samples + static_cast<size_t>(fs) + 1;
+        std::vector<int16_t> padded;
+        std::span<const int16_t> eval_span = samples;
+        if (samples.size() < min_len) {
+            padded.assign(min_len, 0);
+            std::copy(samples.begin(), samples.end(), padded.begin());
+            eval_span = padded;
+        }
+
+        std::vector<double> filtered_spec;
+        auto eval_res = dsp::process_frequency_pair(eval_span, eval_pair, eval_cfg, &filtered_spec);
+        if (!filtered_spec.empty()) {
+            spec_power = std::move(filtered_spec);
+        }
+        signal_db = eval_res.signal_db;
+        noise_db = eval_res.noise_db;
+        snr_db = eval_res.snr_db;
+        segments_used = eval_res.segments_used;
+        segments_rejected = eval_res.segments_rejected;
+        eval_pass = eval_res.pass;
+    } else if (is_dual_tone) {
         auto snr_res = dsp::calc_snr(spec_power, fs, oae_bin > 0 ? oae_bin : f1);
         signal_db = snr_res.signal_db;
         noise_db = snr_res.noise_db;
         snr_db = snr_res.snr_db;
-        f1_db = bin_power_db(spec_power, f1);
-        f2_db = bin_power_db(spec_power, f2);
-        imd_db = (imd_bin > 0) ? bin_power_db(spec_power, imd_bin) : -120.0;
     } else {
         auto snr_res = dsp::calc_snr(spec_power, fs, f1);
         signal_db = snr_res.signal_db;
         noise_db = snr_res.noise_db;
         snr_db = snr_res.snr_db;
-        f1_db = signal_db;
+    }
 
+    if (is_dual_tone) {
+        f1_db = bin_power_db(spec_power, f1);
+        f2_db = bin_power_db(spec_power, f2);
+        imd_db = (imd_bin > 0) ? bin_power_db(spec_power, imd_bin) : -120.0;
+    } else {
+        f1_db = signal_db;
         if (2u * f1 <= nyquist_bin) {
             h2_bin = 2u * f1;
             h2_db = bin_power_db(spec_power, h2_bin);
@@ -871,8 +924,12 @@ std::string SessionRunner::analyze_pcm_to_dev_json(std::span<const int16_t> samp
     if (opts.amplitude_applied >= 0.0) {
         ss << "      \"amplitude_applied\": " << std::fixed << std::setprecision(3) << opts.amplitude_applied << ",\n";
     }
-    ss << "      \"segments_used\": 1,\n";
-    ss << "      \"segments_rejected\": 0,\n";
+    ss << "      \"segments_used\": " << segments_used << ",\n";
+    ss << "      \"segments_rejected\": " << segments_rejected << ",\n";
+    ss << "      \"overrides_applied\": " << (opts.apply_dsp_filters ? "true" : "false") << ",\n";
+    if (opts.apply_dsp_filters) {
+        ss << "      \"pass\": " << (eval_pass ? "true" : "false") << ",\n";
+    }
     ss << "      \"peak_dbfs\": " << std::fixed << std::setprecision(1) << health.peak_dbfs << ",\n";
     ss << "      \"rms_dbfs\": " << std::fixed << std::setprecision(1) << health.rms_dbfs << ",\n";
     ss << "      \"clipped_samples\": " << health.clipped_samples << ",\n";

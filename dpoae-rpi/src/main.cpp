@@ -44,6 +44,7 @@ int main(int argc, char* argv[]) {
     bool tone_test_mode = false;
     std::string analyze_wav_path = "";
     bool freq_explicit = false;
+    bool apply_dsp_overrides = false;
     oae::session::ToneTestConfig tone_opts;
 
     std::optional<bool> override_fit_check;
@@ -80,6 +81,8 @@ int main(int argc, char* argv[]) {
             tone_test_mode = true;
         } else if (arg == "--analyze-wav" && i + 1 < argc) {
             analyze_wav_path = argv[++i];
+        } else if (arg == "--apply-dsp-overrides") {
+            apply_dsp_overrides = true;
         } else if (arg == "--channel" && i + 1 < argc) {
             tone_opts.channel = argv[++i];
         } else if (arg == "--freq" && i + 1 < argc) {
@@ -152,6 +155,25 @@ int main(int argc, char* argv[]) {
         oae::session::WavAnalysisOptions wav_opts;
         wav_opts.target_hz = freq_explicit ? tone_opts.freq_hz : 0.0;
         wav_opts.f2_hz = tone_opts.f2_hz;
+        wav_opts.apply_dsp_filters = apply_dsp_overrides;
+
+        std::string cfg_err;
+        if (auto cfg_opt = oae::OaeConfig::load_from_file(config_path, profile_name, &cfg_err)) {
+            wav_opts.amp_threshold = cfg_opt->artifact.amp_threshold;
+            wav_opts.art_threshold_db = cfg_opt->artifact.art_threshold_db;
+            wav_opts.snr_threshold_db = cfg_opt->test.snr_threshold_db;
+            wav_opts.snr_floor_db = cfg_opt->artifact.snr_floor_db;
+        }
+        if (override_amp_threshold.has_value()) {
+            wav_opts.amp_threshold = std::max<int32_t>(1, *override_amp_threshold);
+        }
+        if (override_art_threshold.has_value()) {
+            wav_opts.art_threshold_db = std::max(0.5, *override_art_threshold);
+        }
+        if (override_snr_threshold.has_value()) {
+            wav_opts.snr_threshold_db = *override_snr_threshold;
+        }
+
         std::string json_out;
         std::string wav_err;
         if (!oae::session::SessionRunner::analyze_wav_file(analyze_wav_path, wav_opts, json_out, &wav_err)) {

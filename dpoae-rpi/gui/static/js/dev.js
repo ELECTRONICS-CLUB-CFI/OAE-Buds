@@ -231,11 +231,15 @@ export async function fetchDevRuns(options = {}) {
   notify("dev_metrics");
 }
 
+let lastUploadedWavFile = null;
+let analysisNonce = 0;
+
 export async function loadDevSpectrum(filename) {
   if (!filename) return;
   const reqId = ++activeSpectrumRequestId;
   store.dev.selectedRunFilename = filename;
   store.dev.wavAnalyzeError = null;
+  lastUploadedWavFile = null;
   revokeLocalAudioUrl();
   try {
     const resp = await fetch(`/api/dev/spectrum/${encodeURIComponent(filename)}`, { cache: "no-store" });
@@ -243,6 +247,7 @@ export async function loadDevSpectrum(filename) {
     if (resp.ok) {
       store.dev.spectrumData = await resp.json();
       store.dev.selectedPairIndex = 0;
+      analysisNonce += 1;
     }
   } catch (err) {
     console.error("Failed to load dev spectrum:", err);
@@ -260,16 +265,40 @@ function readOptionalWavFreq(id) {
   return Number.isFinite(n) && n >= 50 && n <= 20000 ? n : null;
 }
 
+function appendWavOverrideQuery(qs) {
+  if (!store.settings.dev_overrides_enabled) return;
+  const ov = store.settings.dev_overrides || {};
+  const cfg = store.config || {};
+  const amp = ov.amp_threshold ?? cfg.amp_threshold;
+  const art = ov.art_threshold_db ?? cfg.art_threshold_db;
+  const snr = ov.snr_threshold_db ?? cfg.snr_threshold_db;
+  qs.set("use_overrides", "true");
+  if (Number.isFinite(Number(amp)) && Number(amp) >= 1) qs.set("amp_threshold", String(Math.round(Number(amp))));
+  if (Number.isFinite(Number(art)) && Number(art) >= 0.5) qs.set("art_threshold_db", String(Number(art)));
+  if (Number.isFinite(Number(snr))) qs.set("snr_threshold_db", String(Number(snr)));
+}
+
+function reanalyzeCurrentWavIfActive() {
+  const sel = String(store.dev.selectedRunFilename || "");
+  if (sel.startsWith("upload:") && lastUploadedWavFile) {
+    analyzeUploadedWav(lastUploadedWavFile, readOptionalWavFreq("dev-wav-target-hz"), readOptionalWavFreq("dev-wav-f2-hz"));
+  } else if (sel.startsWith("wav:")) {
+    analyzeSavedWav(sel.slice(4), readOptionalWavFreq("dev-wav-target-hz"), readOptionalWavFreq("dev-wav-f2-hz"));
+  }
+}
+
 export async function analyzeSavedWav(filename, targetHz = null, f2Hz = null) {
   if (!filename) return;
   const reqId = ++activeSpectrumRequestId;
   store.dev.wavAnalyzeBusy = true;
   store.dev.wavAnalyzeError = null;
+  lastUploadedWavFile = null;
   notify("dev_metrics");
 
   const qs = new URLSearchParams();
   if (targetHz !== null && targetHz > 0) qs.set("target_hz", String(targetHz));
   if (f2Hz !== null && f2Hz > 0) qs.set("f2_hz", String(f2Hz));
+  appendWavOverrideQuery(qs);
   const query = qs.toString() ? `?${qs.toString()}` : "";
 
   try {
@@ -285,6 +314,7 @@ export async function analyzeSavedWav(filename, targetHz = null, f2Hz = null) {
     store.dev.selectedRunFilename = body.filename || `wav:${filename}`;
     store.dev.spectrumData = body;
     store.dev.selectedPairIndex = 0;
+    analysisNonce += 1;
   } catch (err) {
     if (reqId === activeSpectrumRequestId) {
       store.dev.wavAnalyzeError = err.message;
@@ -302,12 +332,14 @@ export async function analyzeUploadedWav(file, targetHz = null, f2Hz = null) {
   const reqId = ++activeSpectrumRequestId;
   store.dev.wavAnalyzeBusy = true;
   store.dev.wavAnalyzeError = null;
+  lastUploadedWavFile = file;
   notify("dev_metrics");
 
   const qs = new URLSearchParams();
   qs.set("filename", file.name || "uploaded.wav");
   if (targetHz !== null && targetHz > 0) qs.set("target_hz", String(targetHz));
   if (f2Hz !== null && f2Hz > 0) qs.set("f2_hz", String(f2Hz));
+  appendWavOverrideQuery(qs);
 
   try {
     const resp = await fetch(`/api/dev/analyze-wav?${qs.toString()}`, {
@@ -327,6 +359,7 @@ export async function analyzeUploadedWav(file, targetHz = null, f2Hz = null) {
     store.dev.selectedRunFilename = body.filename || `upload:${file.name}`;
     store.dev.spectrumData = body;
     store.dev.selectedPairIndex = 0;
+    analysisNonce += 1;
   } catch (err) {
     if (reqId === activeSpectrumRequestId) {
       store.dev.wavAnalyzeError = err.message;
@@ -757,7 +790,7 @@ function renderSpectrumAndWaveform() {
     specBtn.textContent = formatSpectrumRangeLabel(specMinHz, specMaxHz);
   }
 
-  const pairMetaKey = `${store.dev.selectedRunFilename}:${idx}:${pairs.length}:${sampleRate}:${pair.wav_file || ""}:${localAudioObjectUrl || ""}:${pair.segments_used}`;
+  const pairMetaKey = `${store.dev.selectedRunFilename}:${analysisNonce}:${idx}:${pairs.length}:${sampleRate}:${pair.wav_file || ""}:${localAudioObjectUrl || ""}:${pair.segments_used}:${pair.segments_rejected ?? 0}:${pair.overrides_applied ? 1 : 0}`;
   if (pairMetaKey !== lastPairMetaKey) {
     lastPairMetaKey = pairMetaKey;
     if (pairTabs) {
@@ -786,9 +819,13 @@ function renderSpectrumAndWaveform() {
           ? `<span class="badge badge-danger">${pair.clipped_samples} Clipped</span>`
           : `<span class="badge badge-success">0 Clipped</span>`;
       const rejectBadge =
-        !isBenchRun && pair.segments_used === 0
+        pair.segments_used === 0
           ? `<span class="badge badge-warning">All segments rejected (&gt; Amp Check) — raw block shown</span>`
           : "";
+      const dspSegBadge = pair.overrides_applied
+        ? `<span class="badge ${pair.pass ? "badge-success" : "badge-danger"}">${pair.pass ? "DSP PASS" : "DSP FAIL"}</span>`
+          + `<span class="badge badge-neutral">Segments: ${pair.segments_used} used / ${pair.segments_rejected ?? 0} rejected</span>`
+        : "";
       const normSignalDb = Number(pair.signal_db || 0) - normOffsetDb;
       const peakBadge =
         typeof pair.measured_peak_hz === "number" && Number.isFinite(pair.measured_peak_hz)
@@ -816,6 +853,7 @@ function renderSpectrumAndWaveform() {
         <span class="badge badge-neutral">${sigLabel}: ${normSignalDb.toFixed(1)} dB | SNR: ${Number(pair.snr_db).toFixed(1)} dB</span>
         ${thdBadge}
         ${latencyBadge}
+        ${dspSegBadge}
         ${rejectBadge}
       `;
     }
@@ -854,7 +892,7 @@ function renderSpectrumAndWaveform() {
   }
 
   const theme = getEffectiveTheme();
-  const renderKey = `${store.dev.selectedRunFilename}:${idx}:${sampleRate}:${theme}:${devChartMode}:${specMinHz}:${specMaxHz}:${pair.f1}:${pair.measured_peak_hz ?? ""}`;
+  const renderKey = `${store.dev.selectedRunFilename}:${analysisNonce}:${idx}:${sampleRate}:${theme}:${devChartMode}:${specMinHz}:${specMaxHz}:${pair.f1}:${pair.measured_peak_hz ?? ""}`;
   if (renderKey === lastSpectrumRenderKey) return;
   lastSpectrumRenderKey = renderKey;
 
@@ -1214,16 +1252,21 @@ export function initDev() {
       dev_overrides_enabled: Boolean(e.target.checked),
       dev_overrides: readOverridesFromInputs(),
     });
+    reanalyzeCurrentWavIfActive();
   });
 
   ["ov-snr", "ov-tone-sec", "ov-min-freqs", "ov-amp", "ov-art"].forEach((id) => {
     document.getElementById(id).addEventListener("change", () => {
       updateSettings({ dev_overrides: readOverridesFromInputs() });
+      if (store.settings.dev_overrides_enabled && (id === "ov-snr" || id === "ov-amp" || id === "ov-art")) {
+        reanalyzeCurrentWavIfActive();
+      }
     });
   });
 
   document.getElementById("btn-reset-overrides").addEventListener("click", () => {
     updateSettings({ dev_overrides_enabled: false, dev_overrides: {} });
+    reanalyzeCurrentWavIfActive();
   });
 
   // Console Drawer

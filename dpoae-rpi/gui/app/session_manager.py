@@ -386,6 +386,10 @@ class SessionManager:
         wav_path: Path,
         target_hz: float | None = None,
         f2_hz: float | None = None,
+        use_overrides: bool = False,
+        amp_threshold: int | None = None,
+        art_threshold_db: float | None = None,
+        snr_threshold_db: float | None = None,
     ) -> dict[str, Any]:
         """Run C++ offline --analyze-wav on a WAV file (hardware-free, ephemeral)."""
         if not self.binary_path.is_file():
@@ -395,6 +399,7 @@ class SessionManager:
 
         cmd = [
             str(self.binary_path),
+            "--config", str(self.config_path),
             "--analyze-wav", str(wav_path),
             "--json-stream",
         ]
@@ -402,6 +407,14 @@ class SessionManager:
             cmd.extend(["--freq", str(target_hz)])
         if f2_hz is not None and f2_hz > 0:
             cmd.extend(["--f2", str(f2_hz)])
+        if use_overrides:
+            cmd.append("--apply-dsp-overrides")
+            if amp_threshold is not None:
+                cmd.extend(["--amp-threshold", str(int(amp_threshold))])
+            if art_threshold_db is not None:
+                cmd.extend(["--art-threshold", str(float(art_threshold_db))])
+            if snr_threshold_db is not None:
+                cmd.extend(["--snr-threshold", str(float(snr_threshold_db))])
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,

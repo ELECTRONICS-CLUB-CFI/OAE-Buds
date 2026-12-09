@@ -283,3 +283,25 @@ def test_analyze_wav_endpoints_and_tone_test_sidecar(tmp_path: Path) -> None:
 
         bad_res = client.post("/api/dev/analyze-wav?filename=bad.wav", content=b"NOT_A_WAV" * 10)
         assert bad_res.status_code == 400
+
+        strict_res = client.post(
+            "/api/dev/analyze-wav?filename=mic_capture.wav&target_hz=1000&use_overrides=true&amp_threshold=500&art_threshold_db=4.0&snr_threshold_db=7.0",
+            content=wav_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert strict_res.status_code == 200
+        strict_pair = strict_res.json()["pairs"][0]
+        assert strict_pair["overrides_applied"] is True
+        assert strict_pair["segments_used"] == 0
+        assert strict_pair["pass"] is False
+
+        relaxed_res = client.post(
+            "/api/dev/analyze-wav?filename=mic_capture.wav&target_hz=1000&use_overrides=true&amp_threshold=5000&art_threshold_db=4.0&snr_threshold_db=7.0",
+            content=wav_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert relaxed_res.status_code == 200
+        relaxed_pair = relaxed_res.json()["pairs"][0]
+        assert relaxed_pair["overrides_applied"] is True
+        assert relaxed_pair["segments_used"] == 1
+        assert relaxed_pair["pass"] is True

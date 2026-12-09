@@ -312,6 +312,10 @@ def create_app(
         request: Request,
         target_hz: float | None = Query(default=None, ge=50.0, le=20000.0),
         f2_hz: float | None = Query(default=None, ge=50.0, le=20000.0),
+        use_overrides: bool = Query(default=False),
+        amp_threshold: int | None = Query(default=None, ge=1),
+        art_threshold_db: float | None = Query(default=None, ge=0.5),
+        snr_threshold_db: float | None = Query(default=None),
         filename: str = Query(default="uploaded.wav", max_length=128),
     ) -> dict[str, Any]:
         body = await request.body()
@@ -327,7 +331,15 @@ def create_app(
             tmp_wav = Path(tmp_dir) / "upload.wav"
             tmp_wav.write_bytes(body)
             try:
-                data = await session_mgr.analyze_wav_file(tmp_wav, target_hz=target_hz, f2_hz=f2_hz)
+                data = await session_mgr.analyze_wav_file(
+                    tmp_wav,
+                    target_hz=target_hz,
+                    f2_hz=f2_hz,
+                    use_overrides=use_overrides,
+                    amp_threshold=amp_threshold,
+                    art_threshold_db=art_threshold_db,
+                    snr_threshold_db=snr_threshold_db,
+                )
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=500, detail=str(exc)) from exc
             except ValueError as exc:
@@ -345,6 +357,10 @@ def create_app(
         filename: str,
         target_hz: float | None = Query(default=None, ge=50.0, le=20000.0),
         f2_hz: float | None = Query(default=None, ge=50.0, le=20000.0),
+        use_overrides: bool = Query(default=False),
+        amp_threshold: int | None = Query(default=None, ge=1),
+        art_threshold_db: float | None = Query(default=None, ge=0.5),
+        snr_threshold_db: float | None = Query(default=None),
     ) -> dict[str, Any]:
         try:
             wav_path = records_mgr.get_wav_path(filename)
@@ -353,7 +369,15 @@ def create_app(
         if wav_path is None:
             raise HTTPException(status_code=404, detail="WAV recording not found.")
         try:
-            data = await session_mgr.analyze_wav_file(wav_path, target_hz=target_hz, f2_hz=f2_hz)
+            data = await session_mgr.analyze_wav_file(
+                wav_path,
+                target_hz=target_hz,
+                f2_hz=f2_hz,
+                use_overrides=use_overrides,
+                amp_threshold=amp_threshold,
+                art_threshold_db=art_threshold_db,
+                snr_threshold_db=snr_threshold_db,
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except ValueError as exc:

@@ -78,6 +78,11 @@ struct WavAnalysisOptions {
     double amplitude_applied = -1.0;
     std::string wav_file;
     std::string label;
+    bool apply_dsp_filters = false;
+    int32_t amp_threshold = 500;
+    double art_threshold_db = 4.0;
+    double snr_threshold_db = 7.0;
+    double snr_floor_db = -25.0;
 };
 
 class SessionRunner {

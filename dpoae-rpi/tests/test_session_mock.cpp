@@ -274,6 +274,59 @@ TEST(SessionMockTest, AnalyzeWavSupportsMonoAndStereoPcm) {
     EXPECT_NE(dual_json.find("\"f2\": 2016"), std::string::npos);
     EXPECT_NE(dual_json.find("\"oae_bin\": 1264"), std::string::npos);
     EXPECT_NE(dual_json.find("\"imd_bin\": 2392"), std::string::npos);
+
+    // DSP override filtering (amp_threshold + art_threshold_db) on 5s WAV
+    std::vector<int16_t> long_samples(5 * 48000, 0);
+    uint32_t rng = 12345u;
+    for (size_t i = 0; i < long_samples.size(); ++i) {
+        double t = static_cast<double>(i) / 48000.0;
+        rng = rng * 1664525u + 1013904223u;
+        double tiny_noise = static_cast<double>((static_cast<int32_t>(rng >> 16) % 41) - 20);
+        double val = 1500.0 * std::sin(2.0 * M_PI * 1640.0 * t)
+                   + 3000.0 * std::sin(2.0 * M_PI * 2016.0 * t)
+                   + 200.0 * std::sin(2.0 * M_PI * 1264.0 * t)
+                   + tiny_noise;
+        long_samples[i] = static_cast<int16_t>(val);
+    }
+    // Inject broadband burst (< 6 kHz) into block 2 (samples 96000..144000)
+    for (size_t i = 96000; i < 144000; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        int16_t noise = static_cast<int16_t>((static_cast<int32_t>(rng >> 16) % 10000) - 5000);
+        long_samples[i] = noise;
+    }
+    const std::string long_path = "./test_results/analyze_test_overrides.wav";
+    ASSERT_TRUE(oae::session::SessionRunner::save_wav(long_path, long_samples, 48000));
+
+    // Low amp_threshold=500 rejects all blocks (~2800 mean |PCM|)
+    oae::session::WavAnalysisOptions strict_amp;
+    strict_amp.apply_dsp_filters = true;
+    strict_amp.amp_threshold = 500;
+    strict_amp.art_threshold_db = 4.0;
+    std::string strict_json;
+    ASSERT_TRUE(oae::session::SessionRunner::analyze_wav_file(long_path, strict_amp, strict_json, &err));
+    EXPECT_NE(strict_json.find("\"overrides_applied\": true"), std::string::npos);
+    EXPECT_NE(strict_json.find("\"segments_used\": 0"), std::string::npos);
+    EXPECT_NE(strict_json.find("\"segments_rejected\": 4"), std::string::npos);
+    EXPECT_NE(strict_json.find("\"pass\": false"), std::string::npos);
+
+    // Raising amp_threshold=5000 accepts clean blocks and rejects the burst block via art_threshold_db=4.0
+    oae::session::WavAnalysisOptions relaxed_amp;
+    relaxed_amp.apply_dsp_filters = true;
+    relaxed_amp.amp_threshold = 5000;
+    relaxed_amp.art_threshold_db = 4.0;
+    relaxed_amp.snr_threshold_db = 7.0;
+    std::string relaxed_json;
+    ASSERT_TRUE(oae::session::SessionRunner::analyze_wav_file(long_path, relaxed_amp, relaxed_json, &err));
+    EXPECT_NE(relaxed_json.find("\"segments_used\": 3"), std::string::npos);
+    EXPECT_NE(relaxed_json.find("\"segments_rejected\": 1"), std::string::npos);
+    EXPECT_NE(relaxed_json.find("\"pass\": true"), std::string::npos);
+
+    // Raising art_threshold_db=80.0 also accepts the burst block (0 rejected)
+    relaxed_amp.art_threshold_db = 80.0;
+    std::string high_art_json;
+    ASSERT_TRUE(oae::session::SessionRunner::analyze_wav_file(long_path, relaxed_amp, high_art_json, &err));
+    EXPECT_NE(high_art_json.find("\"segments_used\": 4"), std::string::npos);
+    EXPECT_NE(high_art_json.find("\"segments_rejected\": 0"), std::string::npos);
 }
 
 #ifndef GTEST_INCLUDE_GTEST_GTEST_H_
